@@ -486,6 +486,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - 扫描流程
 
+    /// 自己应用的所有可见窗口区域（控制窗、软件选择面板等），用于强制跳过 OCR 和覆盖层。
+    /// 不能只依赖 windowRegions 的“最上层”判断：覆盖层/悬浮窗可能让顺序判断失效。
+    private func ownWindowRects(for shot: DisplayShot) -> [CGRect] {
+        let primaryScreen = NSScreen.screens.first { $0.frame.origin == .zero } ?? NSScreen.screens.first
+        let primaryHeight = primaryScreen?.frame.height ?? shot.screenFrame.height
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+        var rects: [CGRect] = []
+        for window in list {
+            guard let layer = window[kCGWindowLayer as String] as? Int, layer >= 0, layer <= 8,
+                  let ownerPID = (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  ownerPID == getpid(),
+                  let b = window[kCGWindowBounds as String] as? [String: Any] else { continue }
+            let alpha = (window[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
+            guard alpha > 0.05, layer != 1 else { continue }
+            let x = (b["X"] as? NSNumber)?.doubleValue ?? 0
+            let y = (b["Y"] as? NSNumber)?.doubleValue ?? 0
+            let width = (b["Width"] as? NSNumber)?.doubleValue ?? 0
+            let height = (b["Height"] as? NSNumber)?.doubleValue ?? 0
+            guard width > 30, height > 30 else { continue }
+            let cocoaRect = CGRect(x: x, y: primaryHeight - y - height, width: width, height: height)
+            let local = CGRect(x: cocoaRect.minX - shot.screenFrame.minX,
+                               y: shot.screenFrame.maxY - cocoaRect.maxY,
+                               width: cocoaRect.width,
+                               height: cocoaRect.height)
+            let clipped = local.intersection(CGRect(origin: .zero, size: shot.pointSize))
+            if !clipped.isNull, clipped.width > 2, clipped.height > 2 { rects.append(clipped) }
+        }
+        return rects
+    }
+
     /// 按前后顺序把屏幕上的窗口换算成本地坐标，供 OCR 判断文字属于哪个应用
     private func windowRegions(for shot: DisplayShot) -> [WindowRegion] {
         let primaryScreen = NSScreen.screens.first { $0.frame.origin == .zero } ?? NSScreen.screens.first
@@ -654,7 +684,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
             let focusRegions = focusProtector.focusedEditableRegions()
             let protectedByDisplay = Dictionary(uniqueKeysWithValues: shots.map { shot in
-                let rects = focusRegions.compactMap { localRects(fromQuartz: $0.rect, for: shot) }
+                var rects = focusRegions.compactMap { localRects(fromQuartz: $0.rect, for: shot) }
+                rects.append(contentsOf: ownWindowRects(for: shot))
                 return (shot.displayID, rects)
             })
             overlay.applyProtection(protectedByDisplay)
