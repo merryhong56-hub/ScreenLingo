@@ -14,6 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let focusProtector = FocusProtector()
     private lazy var control = ControlWindowController(settings: settings)
     private var lastFrontWindowID: CGWindowID?
+    private var lastActiveBundleID: String?
 
     private var statusItem: NSStatusItem!
     private var running = false
@@ -547,16 +548,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return false
     }
 
-    /// 当前前台普通窗口的 CGWindowID；自己应用的窗口不算
+    /// 当前前台普通窗口的 CGWindowID；包含自己的控制窗，跳过自己的透明覆盖层
     private func frontmostWindowID() -> CGWindowID? {
-        // 不能只在“前台应用不是自己”时判断：控制窗口可能正挡在屏幕前面。
-        // 直接取窗口栈里最靠前的、不属于本应用的普通窗口，作为当前被翻译内容所属的窗口。
+        // 控制窗口/选择面板可能悬在别的应用上方，但应用本身不一定是 active；
+        // 把它算作前台窗口，这样扫描时会先清掉旧译文，避免旧译文继续压在控制窗上。
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
         for window in list {
             guard let layer = window[kCGWindowLayer as String] as? Int, layer >= 0, layer <= 8,
                   let number = (window[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
-                  let owner = (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-                  owner != getpid() else { continue }
+                  let owner = (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value else { continue }
+            // 自己的控制窗/软件选择面板也要算作前台窗口：它们可能悬在别的应用上方，
+            // 但应用本身不一定被激活（例如程序化切换）。跳过自己的透明覆盖层即可。
+            if owner == getpid(), layer == 1 { continue }
             let alpha = (window[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
             guard alpha > 0.05,
                   let b = window[kCGWindowBounds as String] as? [String: Any],
@@ -586,6 +589,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func scanOnce() {
         guard running, !busy else { return }
+        // 兜底：不依赖 NSWorkspace 通知。即使用 AppleScript/程序化激活切回本应用，
+        // 也在第一帧扫描时清掉上一界面的旧译文，避免它们继续盖在新界面上。
+        let activeBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        if let last = lastActiveBundleID, last != activeBundle {
+            STLog.log("active app changed \(last) -> \(activeBundle ?? "nil"), clearing overlay")
+            overlay.clear()
+            screenStates.removeAll()
+            lastFrontWindowID = nil
+        }
+        lastActiveBundleID = activeBundle
         if Self.hasBlockingSystemUI() {
             overlay.hideAll()
             screenStates.removeAll()
