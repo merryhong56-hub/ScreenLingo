@@ -1,0 +1,209 @@
+import Foundation
+import Translation
+import NaturalLanguage
+
+enum TranslationFailure: LocalizedError {
+    case notInstalled(from: String, to: String)
+    case unsupportedPair(from: String, to: String)
+    case requestFailed
+
+    var errorDescription: String? {
+        switch self {
+        case let .notInstalled(from, to):
+            return "\(from) → \(to) 的离线语言包尚未安装"
+        case let .unsupportedPair(from, to):
+            return "系统不支持 \(from) → \(to) 的翻译"
+        case .requestFailed:
+            return "翻译请求失败"
+        }
+    }
+}
+
+actor TranslationService {
+    private var localSessions: [String: TranslationSession] = [:]
+    private var cache: [String: String] = [:]
+    private var failedPairs: Set<String> = []
+
+    // MARK: - 语言包状态
+
+    func installedStatus(from: String, to: String) async -> Bool {
+        let availability = LanguageAvailability()
+        let status = await availability.status(from: Locale.Language(identifier: from),
+                                               to: Locale.Language(identifier: to))
+        return status == .installed
+    }
+
+    // MARK: - 对外接口
+
+    func translate(texts: [String], from: String, to: String, mode: EngineKind) async throws -> [String: String] {
+        guard from != to else { return [:] }
+        var result: [String: String] = [:]
+        var pending: [String] = []
+
+        for text in texts {
+            let key = cacheKey(from: from, to: to, text: text)
+            if let cached = cache[key] {
+                result[text] = cached
+            } else if !pending.contains(text) {
+                pending.append(text)
+            }
+            if result[text] == nil && cache[key] != nil { continue }
+        }
+        if pending.isEmpty { return result }
+
+        switch mode {
+        case .local:
+            let translated = try await localTranslate(pending, from: from, to: to)
+            for (source, target) in translated {
+                result[source] = target
+                cache[cacheKey(from: from, to: to, text: source)] = target
+            }
+        case .online:
+            let translated = await myMemoryTranslate(pending, from: from, to: to)
+            for (source, target) in translated {
+                result[source] = target
+                cache[cacheKey(from: from, to: to, text: source)] = target
+            }
+        }
+        trimCacheIfNeeded()
+        return result
+    }
+
+    private func cacheKey(from: String, to: String, text: String) -> String {
+        "\(from)|\(to)|\(text)"
+    }
+
+    private func trimCacheIfNeeded() {
+        if cache.count > 5000 { cache.removeAll(keepingCapacity: true) }
+    }
+
+    // MARK: - Apple 本地翻译
+
+    private func localTranslate(_ texts: [String], from: String, to: String) async throws -> [String: String] {
+        let pairKey = "\(from)|\(to)"
+        if failedPairs.contains(pairKey) { throw TranslationFailure.notInstalled(from: from, to: to) }
+
+        let availability = LanguageAvailability()
+        let status = await availability.status(from: Locale.Language(identifier: from),
+                                               to: Locale.Language(identifier: to))
+        switch status {
+        case .installed:
+            break
+        case .supported:
+            throw TranslationFailure.notInstalled(from: from, to: to)
+        default:
+            throw TranslationFailure.unsupportedPair(from: from, to: to)
+        }
+
+        let session: TranslationSession
+        if let existing = localSessions[pairKey] {
+            session = existing
+        } else {
+            session = TranslationSession(installedSource: Locale.Language(identifier: from),
+                                         target: Locale.Language(identifier: to))
+            localSessions[pairKey] = session
+        }
+
+        do {
+            let requests = texts.map { TranslationSession.Request(sourceText: $0) }
+            let responses = try await session.translations(from: requests)
+            var translated: [String: String] = [:]
+            for response in responses {
+                translated[response.sourceText] = response.targetText
+            }
+            if translated.isEmpty {
+                // 某些实现不回传 sourceText，按顺序对应
+                if responses.count == texts.count {
+                    for (index, response) in responses.enumerated() {
+                        translated[texts[index]] = response.targetText
+                    }
+                }
+            }
+            return translated
+        } catch let error as TranslationError {
+            if error ~= TranslationError.notInstalled {
+                failedPairs.insert(pairKey)
+                throw TranslationFailure.notInstalled(from: from, to: to)
+            }
+            throw TranslationFailure.requestFailed
+        } catch {
+            throw TranslationFailure.requestFailed
+        }
+    }
+
+    // MARK: - MyMemory 在线翻译
+
+    private func myMemoryCode(_ code: String) -> String {
+        switch code {
+        case "zh-Hans": return "zh-CN"
+        case "zh-Hant": return "zh-TW"
+        default: return code
+        }
+    }
+
+    private func myMemoryTranslate(_ texts: [String], from: String, to: String) async -> [String: String] {
+        let source = myMemoryCode(from)
+        let target = myMemoryCode(to)
+        var result: [String: String] = [:]
+        let chunkSize = 4
+
+        for chunkStart in stride(from: 0, to: texts.count, by: chunkSize) {
+            let chunk = Array(texts[chunkStart..<min(chunkStart + chunkSize, texts.count)])
+            await withTaskGroup(of: (String, String?).self) { group in
+                for text in chunk {
+                    group.addTask { [source, target] in
+                        let translated = await Self.myMemoryOne(text: text, source: source, target: target)
+                        return (text, translated)
+                    }
+                }
+                for await (text, translated) in group {
+                    if let translated { result[text] = translated }
+                }
+            }
+        }
+        return result
+    }
+
+    private static func myMemoryOne(text: String, source: String, target: String) async -> String? {
+        guard text.utf8.count <= 460 else { return nil }
+        var components = URLComponents(string: "https://api.mymemory.translated.net/get")
+        components?.queryItems = [
+            URLQueryItem(name: "q", value: text),
+            URLQueryItem(name: "langpair", value: "\(source)|\(target)")
+        ]
+        guard let url = components?.url else { return nil }
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 8
+        request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X) ScreenTranslator/1.0", forHTTPHeaderField: "User-Agent")
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+            let decoded = try JSONDecoder().decode(MyMemoryResponse.self, from: data)
+            var text = decoded.responseData.translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.isEmpty { return nil }
+            if text.uppercased().contains("MYMEMORY WARNING") { return nil }
+            text = Self.unescapeHTML(text)
+            return text
+        } catch {
+            return nil
+        }
+    }
+
+    private static func unescapeHTML(_ text: String) -> String {
+        var value = text
+        let entities = ["&quot;": "\"", "&#39;": "'", "&amp;": "&", "&lt;": "<", "&gt;": ">", "&nbsp;": " "]
+        for (entity, replacement) in entities {
+            value = value.replacingOccurrences(of: entity, with: replacement)
+        }
+        return value
+    }
+}
+
+private struct MyMemoryResponse: Decodable {
+    struct Data: Decodable {
+        let translatedText: String
+    }
+    let responseData: Data
+}

@@ -1,0 +1,806 @@
+import Cocoa
+import Translation
+import CoreGraphics
+import ScreenCaptureKit
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let settings = Settings.shared
+    private let scanner = ScreenScanner()
+    private let analyzer = TextAnalyzer()
+    private let translator = TranslationService()
+    private let overlay = OverlayManager()
+    private let languageWindow = LanguagePackWindowController()
+    private lazy var control = ControlWindowController(settings: settings)
+
+    private var statusItem: NSStatusItem!
+    private var running = false
+    private var busy = false
+    private var generation = 0
+    private var timer: Timer?
+    private var screenStates: [CGDirectDisplayID: (hash: UInt64, blocks: [OverlayBlock], thumbnail: [UInt8])] = [:]
+    private var permissionAlertShown = false
+    private var translationCache: [String: String] = [:]
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        STLog.log("app launched, args=\(CommandLine.arguments)")
+        setupStatusItem()
+        setupMainMenu()
+        control.onToggle = { [weak self] in self?.toggleScanning() }
+        control.onSource = { [weak self] language in self?.applySource(language) }
+        control.onTarget = { [weak self] language in self?.applyTarget(language) }
+        control.onEngine = { [weak self] engine in self?.applyEngine(engine) }
+        control.onCover = { [weak self] cover in self?.applyCover(cover) }
+        control.onPermission = { [weak self] in self?.openPrivacySettings() }
+        control.onLanguagePack = { [weak self] in self?.openLanguageWindow() }
+        control.onExcludeApps = { [weak self] in self?.presentExcludedAppsPicker() }
+        overlay.coverBackground = settings.coverBackground
+        overlay.onWindowsChanged = { [weak self] in
+            self?.scanner.invalidate()
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
+                                               name: NSApplication.didChangeScreenParametersNotification,
+                                               object: nil)
+        if CommandLine.arguments.contains("--autostart") {
+            Task { await beginScanning() }
+        } else {
+            control.show(running: running)
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        stopScanning(clearOverlay: true)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        control.show(running: running)
+        return false
+    }
+
+    private func setupMainMenu() {
+        let main = NSMenu()
+        let appItem = NSMenuItem()
+        main.addItem(appItem)
+        let appMenu = NSMenu()
+        let showItem = NSMenuItem(title: "显示控制窗口", action: #selector(showControlWindow), keyEquivalent: "")
+        showItem.target = self
+        appMenu.addItem(showItem)
+        let pack = NSMenuItem(title: "准备翻译语言包…", action: #selector(openLanguageWindow), keyEquivalent: "")
+        pack.target = self
+        appMenu.addItem(pack)
+        appMenu.addItem(.separator())
+        let quit = NSMenuItem(title: "退出屏幕翻译", action: #selector(quitApp), keyEquivalent: "q")
+        quit.target = self
+        appMenu.addItem(quit)
+        appItem.submenu = appMenu
+        NSApp.mainMenu = main
+    }
+
+    @objc private func showControlWindow() {
+        control.show(running: running)
+    }
+
+    // MARK: - 控制窗口回调
+
+    private func applySource(_ language: AppLanguage) {
+        guard language != settings.source else { return }
+        settings.source = language
+        restartIfRunning()
+        control.refreshSettings()
+    }
+
+    private func applyTarget(_ language: AppLanguage) {
+        guard language != settings.target else { return }
+        settings.target = language
+        restartIfRunning()
+        control.refreshSettings()
+    }
+
+    private func applyEngine(_ engine: EngineKind) {
+        guard engine != settings.engine else { return }
+        if engine == .online && !settings.onlineConsentGiven {
+            let alert = NSAlert()
+            alert.messageText = "在线翻译会发送识别出的文字"
+            alert.informativeText = "在线引擎使用 MyMemory 服务：只有文字会发送到网络，截图不会上传。是否继续？"
+            alert.addButton(withTitle: "同意并继续")
+            alert.addButton(withTitle: "取消")
+            if alert.runModal() != .alertFirstButtonReturn {
+                control.refreshSettings()
+                return
+            }
+            settings.onlineConsentGiven = true
+        }
+        settings.engine = engine
+        restartIfRunning()
+        control.refreshSettings()
+    }
+
+    private func applyCover(_ cover: Bool) {
+        guard cover != settings.coverBackground else { return }
+        settings.coverBackground = cover
+        overlay.coverBackground = cover
+        control.refreshSettings()
+    }
+
+    // MARK: - 菜单
+
+    private func setupStatusItem() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let button = statusItem.button {
+            button.image = NSImage(systemSymbolName: "character.bubble",
+                                   accessibilityDescription: "屏幕翻译")
+            button.image?.isTemplate = true
+            button.toolTip = "屏幕翻译"
+        }
+
+        let menu = NSMenu()
+        menu.delegate = self
+
+        let startItem = NSMenuItem(title: "开始屏幕翻译", action: #selector(toggleScanning), keyEquivalent: "t")
+        startItem.target = self
+        startItem.tag = 100
+        menu.addItem(startItem)
+
+        menu.addItem(.separator())
+
+        let sourceItem = NSMenuItem(title: "源语言", action: nil, keyEquivalent: "")
+        let sourceMenu = NSMenu()
+        for language in AppLanguage.sources {
+            let item = NSMenuItem(title: language.name, action: #selector(selectSource(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = language.rawValue
+            sourceMenu.addItem(item)
+        }
+        sourceItem.submenu = sourceMenu
+        menu.addItem(sourceItem)
+
+        let targetItem = NSMenuItem(title: "目标语言", action: nil, keyEquivalent: "")
+        let targetMenu = NSMenu()
+        for language in AppLanguage.targets {
+            let item = NSMenuItem(title: language.name, action: #selector(selectTarget(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = language.rawValue
+            targetMenu.addItem(item)
+        }
+        targetItem.submenu = targetMenu
+        menu.addItem(targetItem)
+
+        let engineItem = NSMenuItem(title: "翻译引擎", action: nil, keyEquivalent: "")
+        let engineMenu = NSMenu()
+        for engine in [EngineKind.local, EngineKind.online] {
+            let item = NSMenuItem(title: engine.name, action: #selector(selectEngine(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = engine.rawValue
+            engineMenu.addItem(item)
+        }
+        engineItem.submenu = engineMenu
+        menu.addItem(engineItem)
+
+        let coverItem = NSMenuItem(title: "用背景色覆盖原文", action: #selector(toggleCover), keyEquivalent: "")
+        coverItem.target = self
+        coverItem.tag = 200
+        menu.addItem(coverItem)
+
+        let intervalItem = NSMenuItem(title: "刷新间隔", action: nil, keyEquivalent: "")
+        let intervalMenu = NSMenu()
+        for (index, value) in [0.4, 0.6, 0.8, 1.2, 2.0, 3.0].enumerated() {
+            let item = NSMenuItem(title: String(format: "%.1f 秒", value),
+                                  action: #selector(selectInterval(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = index
+            intervalMenu.addItem(item)
+        }
+        intervalItem.submenu = intervalMenu
+        menu.addItem(intervalItem)
+
+        menu.addItem(.separator())
+
+        let prepareItem = NSMenuItem(title: "准备翻译语言包…", action: #selector(openLanguageWindow), keyEquivalent: "")
+        prepareItem.target = self
+        menu.addItem(prepareItem)
+
+        let excludeItem = NSMenuItem(title: "不翻译的软件…", action: #selector(presentExcludedAppsPicker), keyEquivalent: "")
+        excludeItem.target = self
+        menu.addItem(excludeItem)
+
+        let permissionItem = NSMenuItem(title: "屏幕录制权限", action: #selector(openPrivacySettings), keyEquivalent: "")
+        permissionItem.target = self
+        permissionItem.tag = 300
+        menu.addItem(permissionItem)
+
+        menu.addItem(.separator())
+
+        let quitItem = NSMenuItem(title: "退出屏幕翻译", action: #selector(quitApp), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        statusItem.menu = menu
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard let startItem = menu.item(withTag: 100) else { return }
+        startItem.title = running ? "停止屏幕翻译" : "开始屏幕翻译"
+        if running {
+            startItem.image = NSImage(systemSymbolName: "stop.circle", accessibilityDescription: nil)
+        } else {
+            startItem.image = NSImage(systemSymbolName: "play.circle", accessibilityDescription: nil)
+        }
+
+        if let sourceMenu = menu.item(withTitle: "源语言")?.submenu {
+            for item in sourceMenu.items {
+                let value = (item.representedObject as? String).flatMap(AppLanguage.init(rawValue:))
+                item.state = (value == settings.source) ? .on : .off
+            }
+        }
+        if let targetMenu = menu.item(withTitle: "目标语言")?.submenu {
+            for item in targetMenu.items {
+                let value = (item.representedObject as? String).flatMap(AppLanguage.init(rawValue:))
+                item.state = (value == settings.target) ? .on : .off
+            }
+        }
+        if let engineMenu = menu.item(withTitle: "翻译引擎")?.submenu {
+            for item in engineMenu.items {
+                let value = (item.representedObject as? String).flatMap(EngineKind.init(rawValue:))
+                item.state = (value == settings.engine) ? .on : .off
+            }
+        }
+        if let coverItem = menu.item(withTag: 200) {
+            coverItem.state = settings.coverBackground ? .on : .off
+        }
+        if let intervalMenu = menu.item(withTitle: "刷新间隔")?.submenu {
+            let intervals = [0.4, 0.6, 0.8, 1.2, 2.0, 3.0]
+            for item in intervalMenu.items {
+                item.state = (intervals[safe: item.tag] == settings.interval) ? .on : .off
+            }
+        }
+        if let permissionItem = menu.item(withTag: 300) {
+            permissionItem.title = CGPreflightScreenCaptureAccess() ? "屏幕录制权限：已授权" : "屏幕录制权限：未授权（点此设置）"
+        }
+        if let prepareItem = menu.item(withTitle: "准备翻译语言包…") {
+            prepareItem.isEnabled = settings.engine == .local
+        }
+    }
+
+    // MARK: - 动作
+
+    @objc private func toggleScanning() {
+        if running {
+            stopScanning(clearOverlay: true)
+            updateStatusIcon()
+        } else {
+            Task { await beginScanning() }
+        }
+    }
+
+    @objc private func selectSource(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let language = AppLanguage(rawValue: raw) else { return }
+        guard language != settings.source else { return }
+        settings.source = language
+        restartIfRunning()
+    }
+
+    @objc private func selectTarget(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let language = AppLanguage(rawValue: raw), language != .auto else { return }
+        guard language != settings.target else { return }
+        settings.target = language
+        restartIfRunning()
+    }
+
+    @objc private func selectEngine(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let engine = EngineKind(rawValue: raw) else { return }
+        guard engine != settings.engine else { return }
+        if engine == .online && !settings.onlineConsentGiven {
+            guard confirmOnlineConsent() else { return }
+        }
+        settings.engine = engine
+        restartIfRunning()
+    }
+
+    @objc private func toggleCover() {
+        settings.coverBackground.toggle()
+        overlay.coverBackground = settings.coverBackground
+    }
+
+    @objc private func selectInterval(_ sender: NSMenuItem) {
+        let intervals = [0.4, 0.6, 0.8, 1.2, 2.0, 3.0]
+        guard let value = intervals[safe: sender.tag] else { return }
+        settings.interval = value
+        if running { startTimer() }
+    }
+
+    @objc private func openLanguageWindow() {
+        if settings.engine != .local {
+            settings.engine = .local
+        }
+        languageWindow.show(source: settings.source, target: settings.target)
+    }
+
+    @objc private func openPrivacySettings() {
+        if !CGPreflightScreenCaptureAccess() {
+            _ = CGRequestScreenCaptureAccess()
+        }
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func quitApp() {
+        NSApp.terminate(nil)
+    }
+
+    @objc private func screensChanged() {
+        guard running else { return }
+        overlay.removeAll()
+        screenStates.removeAll()
+        scanner.invalidate()
+        scanOnce()
+    }
+
+    // MARK: - 启动与权限
+
+    private func beginScanning() async {
+        guard !running else { return }
+        STLog.log("beginScanning, source=\(settings.source.code) target=\(settings.target.code) engine=\(settings.engine.rawValue)")
+        if !CGPreflightScreenCaptureAccess() {
+            STLog.log("preflight false, requesting…")
+            _ = CGRequestScreenCaptureAccess()
+            var granted = false
+            for _ in 0..<40 {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                if CGPreflightScreenCaptureAccess() {
+                    granted = true
+                    break
+                }
+            }
+            if !granted {
+                STLog.log("permission still denied after waiting")
+                presentPermissionAlert()
+                return
+            }
+            STLog.log("permission granted while waiting")
+        }
+
+        if settings.engine == .local, settings.source != .auto {
+            let installed = await translator.installedStatus(from: settings.source.code, to: settings.target.code)
+            if !installed {
+                presentLanguageAlert()
+                return
+            }
+        }
+
+        startScanning()
+    }
+
+    private func startScanning() {
+        STLog.log("startScanning, interval=\(settings.interval)")
+        generation += 1
+        running = true
+        screenStates.removeAll()
+        overlay.removeAll()
+        scanner.invalidate()
+        startTimer()
+        updateStatusIcon()
+        scanOnce()
+    }
+
+    private func stopScanning(clearOverlay: Bool) {
+        STLog.log("stopScanning gen=\(generation)")
+        generation += 1
+        running = false
+        timer?.invalidate()
+        timer = nil
+        busy = false
+        screenStates.removeAll()
+        if clearOverlay {
+            overlay.hideAll()
+            overlay.removeAll()
+        }
+        updateStatusIcon()
+    }
+
+    private func restartIfRunning() {
+        translationCache.removeAll()
+        guard running else { return }
+        stopScanning(clearOverlay: true)
+        Task { await beginScanning() }
+    }
+
+    private func startTimer() {
+        timer?.invalidate()
+        let interval = max(0.4, settings.interval)
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.scanOnce()
+            }
+        }
+        timer.tolerance = 0.2
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    private func updateStatusIcon() {
+        guard let button = statusItem.button else { return }
+        button.image = NSImage(systemSymbolName: running ? "character.bubble.fill" : "character.bubble",
+                               accessibilityDescription: "屏幕翻译")
+        button.image?.isTemplate = true
+        button.appearsDisabled = false
+        control.update(running: running)
+    }
+
+    // MARK: - 扫描流程
+
+    /// 按前后顺序把屏幕上的窗口换算成本地坐标，供 OCR 判断文字属于哪个应用
+    private func windowRegions(for shot: DisplayShot) -> [WindowRegion] {
+        let excludedIDs = Set(settings.excludedBundleIDs)
+        guard !excludedIDs.isEmpty else { return [] }
+        let primaryScreen = NSScreen.screens.first { $0.frame.origin == .zero } ?? NSScreen.screens.first
+        let primaryHeight = primaryScreen?.frame.height ?? shot.screenFrame.height
+        let screenBounds = CGRect(origin: .zero, size: shot.pointSize)
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+        var regions: [WindowRegion] = []
+        for window in list {
+            guard let layer = window[kCGWindowLayer as String] as? Int, layer >= 0, layer <= 8,
+                  let b = window[kCGWindowBounds as String] as? [String: Any] else { continue }
+            let alpha = (window[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
+            guard alpha > 0.05 else { continue }
+            let ownerPID = (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
+            if ownerPID == getpid() { continue }
+            let x = (b["X"] as? NSNumber)?.doubleValue ?? 0
+            let y = (b["Y"] as? NSNumber)?.doubleValue ?? 0
+            let width = (b["Width"] as? NSNumber)?.doubleValue ?? 0
+            let height = (b["Height"] as? NSNumber)?.doubleValue ?? 0
+            guard width > 4, height > 4 else { continue }
+            let cocoaRect = CGRect(x: x, y: primaryHeight - y - height, width: width, height: height)
+            let local = CGRect(x: cocoaRect.minX - shot.screenFrame.minX,
+                               y: shot.screenFrame.maxY - cocoaRect.maxY,
+                               width: cocoaRect.width,
+                               height: cocoaRect.height)
+            let clipped = local.intersection(screenBounds)
+            if !clipped.isNull, clipped.width > 1, clipped.height > 1 {
+                let bundle = ownerPID.flatMap { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
+                regions.append(WindowRegion(rect: clipped,
+                                            isExcluded: bundle.map { excludedIDs.contains($0) } ?? false))
+            }
+        }
+        return regions
+    }
+
+    /// 系统授权/密码等模态窗口出现时，先隐藏译文层，避免盖住系统提示
+    static func hasBlockingSystemUI() -> Bool {
+        let blockedOwners: Set<String> = ["universalAccessAuthWarn", "SecurityAgent", "CoreServicesUIAgent"]
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+        for w in list {
+            let owner = w[kCGWindowOwnerName as String] as? String ?? ""
+            guard blockedOwners.contains(owner) else { continue }
+            let layer = w[kCGWindowLayer as String] as? Int ?? 0
+            guard layer <= 8 else { continue }
+            if let b = w[kCGWindowBounds as String] as? [String: CGFloat],
+               b["Width"] ?? 0 > 60, b["Height"] ?? 0 > 20 {
+                return true
+            }
+        }
+        return false
+    }
+
+    func scanOnce() {
+        guard running, !busy else { return }
+        if Self.hasBlockingSystemUI() {
+            overlay.hideAll()
+            screenStates.removeAll()
+            return
+        }
+        busy = true
+        let currentGeneration = generation
+        let source = settings.source
+        let target = settings.target
+        let engine = settings.engine
+        let cover = settings.coverBackground
+        let statesSnapshot = screenStates
+
+        Task {
+            defer {
+                DispatchQueue.main.async { [weak self] in
+                    self?.busy = false
+                }
+            }
+
+            let shots: [DisplayShot]
+            do {
+                shots = try await scanner.captureAll()
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.running, self.generation == currentGeneration else { return }
+                    self.stopScanning(clearOverlay: true)
+                    self.presentCaptureError(error)
+                }
+                return
+            }
+
+            // 去掉已离开的显示器
+            let activeIDs = Set(shots.map { $0.displayID })
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                for id in self.screenStates.keys where !activeIDs.contains(id) {
+                    self.overlay.remove(displayID: id)
+                    self.screenStates[id] = nil
+                    self.scanner.invalidate()
+                }
+            }
+
+            let changed = shots.filter { shot in
+                guard let state = statesSnapshot[shot.displayID] else { return true }
+                if state.hash == shot.hash { return false }
+                return Self.thumbnailDiffers(old: state.thumbnail, new: shot.thumbnail)
+            }
+            STLog.log("scan: shots=\(shots.count) changed=\(changed.count)")
+            if changed.isEmpty { return }
+
+            let windowRegionsByDisplay = Dictionary(uniqueKeysWithValues: shots.map { shot in
+                (shot.displayID, windowRegions(for: shot))
+            })
+            let analyzed = await Task.detached(priority: .userInitiated) { [analyzer] in
+                changed.map { shot in
+                    autoreleasepool {
+                        (shot, analyzer.analyze(shot: shot, source: source, target: target,
+                                                windowRegions: windowRegionsByDisplay[shot.displayID] ?? []))
+                    }
+                }
+            }.value
+
+            // 汇总需要翻译的文本；常见界面用语直接用固定译法
+            var translations: [String: String] = [:]
+            var textGroups: [String: [String]] = [:]
+            for (_, lines) in analyzed {
+                for line in lines {
+                    let cacheKey = "\(line.sourceCode)|\(line.text)"
+                    if let term = UITermGlossary.translation(for: line.text, target: target) {
+                        translations[cacheKey] = term
+                        continue
+                    }
+                    let stableText = line.text.lowercased().filter { $0.isLetter || $0.isNumber }
+                    let persistentKey = "\(engine.rawValue)|\(target.code)|\(line.sourceCode)|\(stableText)"
+                    if let cached = translationCache[persistentKey] {
+                        translations[cacheKey] = cached
+                        continue
+                    }
+                    let key = line.sourceCode
+                    if textGroups[key] == nil { textGroups[key] = [] }
+                    if !(textGroups[key]?.contains(line.text) ?? false) {
+                        textGroups[key]?.append(line.text)
+                    }
+                }
+            }
+
+            STLog.log("lines per shot: \(analyzed.map { $0.1.count }) groups=\(textGroups.mapValues { $0.count })")
+            var failure: Error?
+            for (sourceCode, texts) in textGroups {
+                do {
+                    let result = try await translator.translate(texts: texts, from: sourceCode,
+                                                                 to: target.code, mode: engine)
+                    for (key, value) in result {
+                        translations["\(sourceCode)|\(key)"] = value
+                        if translationCache.count > 3000 { translationCache.removeAll(keepingCapacity: true) }
+                        let stable = key.lowercased().filter { $0.isLetter || $0.isNumber }
+                        translationCache["\(engine.rawValue)|\(target.code)|\(sourceCode)|\(stable)"] = value
+                    }
+                } catch {
+                    failure = error
+                    break
+                }
+            }
+
+            if let error = failure {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.running, self.generation == currentGeneration else { return }
+                    self.stopScanning(clearOverlay: true)
+                    self.presentTranslationFailure(error)
+                }
+                return
+            }
+
+            STLog.log("translated entries=\(translations.count)")
+            let changedThumbnails: [CGDirectDisplayID: [UInt8]] = Dictionary(uniqueKeysWithValues: changed.map { ($0.displayID, $0.thumbnail) })
+            var results: [ScreenResult] = []
+            for (shot, lines) in analyzed {
+                var blocks: [OverlayBlock] = []
+                for line in lines {
+                    guard let translation = translations["\(line.sourceCode)|\(line.text)"] else { continue }
+                    let cleaned = translation.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !cleaned.isEmpty else { continue }
+                    if cleaned.compare(line.text, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame {
+                        continue
+                    }
+                    blocks.append(OverlayBlock(rect: line.rect,
+                                               text: cleaned,
+                                               backgroundColor: line.backgroundColor,
+                                               textColor: line.textColor,
+                                               fontSize: line.fontSize,
+                                               bold: line.bold))
+                }
+                STLog.log("screen \(shot.displayID) blocks=\(blocks.count) of lines=\(lines.count)")
+                results.append(ScreenResult(displayID: shot.displayID,
+                                            screenFrame: shot.screenFrame,
+                                            blocks: blocks,
+                                            hash: shot.hash))
+            }
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.running, self.generation == currentGeneration else { return }
+                self.overlay.coverBackground = cover
+                self.overlay.apply(results)
+                for result in results {
+                    let thumbnail = changedThumbnails[result.displayID] ?? []
+                    self.screenStates[result.displayID] = (result.hash, result.blocks, thumbnail)
+                }
+            }
+        }
+    }
+
+    private static func thumbnailDiffers(old: [UInt8], new: [UInt8]) -> Bool {
+        guard old.count == new.count, old.count > 0 else { return true }
+        var changedPixels = 0
+        var totalDelta = 0
+        for index in old.indices {
+            let delta = abs(Int(old[index]) - Int(new[index]))
+            totalDelta += delta
+            if delta >= 14 { changedPixels += 1 }
+        }
+        if changedPixels > 90 { return true }
+        return Double(totalDelta) / Double(old.count) > 1.6
+    }
+
+    private func shouldRescan(_ shot: DisplayShot) -> Bool {
+        if let state = screenStates[shot.displayID], state.hash == shot.hash {
+            return false
+        }
+        return true
+    }
+
+    // MARK: - 提示
+
+    private func confirmOnlineConsent() -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "使用在线翻译？"
+        alert.informativeText = "在线翻译会把屏幕上识别到的英文文本发送到第三方服务 MyMemory（mymemory.translated.net）进行翻译。\n\n本地离线翻译不会上传任何内容。"
+        alert.addButton(withTitle: "使用在线翻译")
+        alert.addButton(withTitle: "取消")
+        let response = alert.runModal()
+        guard response == .alertFirstButtonReturn else { return false }
+        settings.onlineConsentGiven = true
+        return true
+    }
+
+    @objc private func presentExcludedAppsPicker() {
+        var seen = Set<String>()
+        var apps: [(String, String)] = []
+        for app in NSWorkspace.shared.runningApplications {
+            guard app.activationPolicy == .regular, let id = app.bundleIdentifier,
+                  id != Bundle.main.bundleIdentifier, !seen.contains(id) else { continue }
+            seen.insert(id)
+            apps.append((id, app.localizedName ?? id))
+        }
+        // 已排除但当前没运行的软件也要列出来，方便取消勾选
+        for id in settings.excludedBundleIDs where !seen.contains(id) {
+            seen.insert(id)
+            var name = id
+            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
+                name = FileManager.default.displayName(atPath: url.path)
+                if name.hasSuffix(".app") { name = String(name.dropLast(4)) }
+            }
+            apps.append((id, name))
+        }
+        apps.sort { $0.1.localizedStandardCompare($1.1) == .orderedAscending }
+
+        guard !apps.isEmpty else {
+            let alert = NSAlert()
+            alert.messageText = "没有可选择的软件"
+            alert.informativeText = "目前没有正在运行的普通窗口应用。先打开需要排除的软件，再回来设置。"
+            alert.runModal()
+            return
+        }
+
+        let alert = NSAlert()
+        alert.messageText = "选择不翻译的软件"
+        alert.informativeText = "勾选后，这些应用的窗口不会被截取，也不会出现译文。"
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 380, height: 260))
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        scroll.drawsBackground = false
+        let docHeight = max(260, CGFloat(apps.count) * 26 + 8)
+        let doc = FlippedView(frame: NSRect(x: 0, y: 0, width: 360, height: docHeight))
+        let selected = Set(settings.excludedBundleIDs)
+        var boxes: [NSButton] = []
+        for (index, item) in apps.enumerated() {
+            let box = NSButton(checkboxWithTitle: item.1, target: nil, action: nil)
+            box.frame = NSRect(x: 8, y: CGFloat(index) * 26 + 3, width: 330, height: 22)
+            box.state = selected.contains(item.0) ? .on : .off
+            box.tag = index
+            doc.addSubview(box)
+            boxes.append(box)
+        }
+        scroll.documentView = doc
+        alert.accessoryView = scroll
+        alert.addButton(withTitle: "保存")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        let newSelection = boxes.compactMap { box -> String? in
+            box.state == .on ? apps[safe: box.tag]?.0 : nil
+        }
+        settings.excludedBundleIDs = newSelection
+        scanner.invalidate()
+        translationCache.removeAll()
+        if running { restartIfRunning() }
+        control.refreshSettings()
+    }
+
+    private func presentPermissionAlert() {
+        guard !permissionAlertShown else { return }
+        permissionAlertShown = true
+        let alert = NSAlert()
+        alert.messageText = "需要屏幕录制权限"
+        alert.informativeText = "请到 系统设置 › 隐私与安全性 › 屏幕录制 中勾选“屏幕翻译”，然后退出并重新打开本应用。"
+        alert.addButton(withTitle: "打开系统设置")
+        alert.addButton(withTitle: "稍后")
+        if alert.runModal() == .alertFirstButtonReturn {
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                NSWorkspace.shared.open(url)
+            }
+        }
+    }
+
+    private func presentLanguageAlert() {
+        let alert = NSAlert()
+        alert.messageText = "\(settings.source.name) → \(settings.target.name) 的离线语言包尚未安装"
+        alert.informativeText = "可以先下载 Apple 离线语言包，或改用在线翻译立即使用。\n\n下载路径：系统设置 › 通用 › 语言与地区 › 翻译语言。"
+        alert.addButton(withTitle: "准备语言包…")
+        alert.addButton(withTitle: "使用在线翻译")
+        alert.addButton(withTitle: "取消")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            languageWindow.show(source: settings.source, target: settings.target)
+        case .alertSecondButtonReturn:
+            if confirmOnlineConsent() {
+                settings.engine = .online
+                Task { await beginScanning() }
+            }
+        default:
+            break
+        }
+    }
+
+    private func presentTranslationFailure(_ error: Error) {
+        let alert = NSAlert()
+        alert.messageText = "翻译失败"
+        alert.informativeText = "\(error.localizedDescription)\n\n可在“准备翻译语言包…”中下载 Apple 离线语言包，或在菜单里切换到在线翻译。"
+        alert.addButton(withTitle: "准备语言包…")
+        alert.addButton(withTitle: "好")
+        if alert.runModal() == .alertFirstButtonReturn {
+            languageWindow.show(source: settings.source, target: settings.target)
+        }
+    }
+
+    private func presentCaptureError(_ error: Error) {
+        STLog.log("capture error: \(error)")
+        let alert = NSAlert()
+        alert.messageText = "无法读取屏幕"
+        alert.informativeText = "\(error.localizedDescription)\n\n请确认已允许“屏幕翻译”录制屏幕。"
+        alert.addButton(withTitle: "打开系统设置")
+        alert.addButton(withTitle: "好")
+        if alert.runModal() == .alertFirstButtonReturn {
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                NSWorkspace.shared.open(url)
+            }
+        }
+    }
+}
+
+extension Array {
+    subscript(safe index: Int) -> Element? {
+        indices.contains(index) ? self[index] : nil
+    }
+}
+
+final class FlippedView: NSView {
+    override var isFlipped: Bool { true }
+}

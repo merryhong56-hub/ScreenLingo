@@ -1,0 +1,8 @@
+.DS_Store
+.build/
+.build-check/
+DerivedData/
+*.dSYM
+*.app
+*.zip
+*.log
