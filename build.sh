@@ -11,6 +11,7 @@ echo "编译中…"
 swiftc -swift-version 5 -O -target arm64-apple-macos26.0 \
   -framework Cocoa -framework AppKit -framework Vision -framework ScreenCaptureKit \
   -framework Translation -framework NaturalLanguage -framework SwiftUI \
+  -framework ApplicationServices \
   "$DIR"/Sources/*.swift \
   -o "$APP/Contents/MacOS/ScreenTranslator"
 

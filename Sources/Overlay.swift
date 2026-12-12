@@ -12,6 +12,10 @@ final class OverlayView: NSView {
     var coverBackground = true {
         didSet { needsDisplay = true }
     }
+    /// 当前焦点输入框区域；这些区域不画译文，并立即移除已有译文
+    var protectedRects: [CGRect] = []
+    /// 本次画面是滚动/切页/切标签等大幅变化；未匹配的旧译文立即移除，不让残影盖住新界面
+    var fastRemoveOnNextIngest = false
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }
@@ -45,7 +49,7 @@ final class OverlayView: NSView {
         var missedScans = 0
         var removing = false
 
-        init(block: OverlayBlock, now: TimeInterval) {
+        init(block: OverlayBlock, now: TimeInterval, fadeDuration: TimeInterval = 0.18) {
             key = Self.normalizedKey(block.text)
             text = block.text
             bold = block.bold
@@ -65,14 +69,15 @@ final class OverlayView: NSView {
             targetAlpha = 1
             currentAlpha = 0
             startTime = now
-            duration = 0.18
+            duration = fadeDuration
         }
 
         static func normalizedKey(_ text: String) -> String {
             text.lowercased().filter { $0.isLetter || $0.isNumber }
         }
 
-        func retarget(_ block: OverlayBlock, now: TimeInterval, epsilon: CGFloat) {
+        func retarget(_ block: OverlayBlock, now: TimeInterval, epsilon: CGFloat,
+                      transitionDuration: TimeInterval? = nil) {
             let dx = abs(currentRect.midX - block.rect.midX)
             let dy = abs(currentRect.midY - block.rect.midY)
             let dw = abs(currentRect.width - block.rect.width)
@@ -93,7 +98,7 @@ final class OverlayView: NSView {
                 startColor = currentColor
                 targetColor = block.textColor
                 startTime = now
-                duration = 0.45
+                duration = max(0.10, transitionDuration ?? 0.45)
             }
             bold = block.bold
             startAlpha = currentAlpha
@@ -110,18 +115,19 @@ final class OverlayView: NSView {
             targetRect = currentRect
             targetFont = currentFont
             targetAlpha = 1
-            // 连续两次都没识别到才淡出，避免 OCR 偶发漏行造成闪烁
-            if missedScans >= 2 { beginRemoval(now: now) }
+            // 连续三次都没识别到才淡出，避免 OCR 偶发漏行造成闪烁；
+            // 0.1 秒扫描时约 0.3 秒，普通移动/轻微重排不会让译文闪没。
+            if missedScans >= 3 { beginRemoval(now: now) }
         }
 
-        func beginRemoval(now: TimeInterval) {
+        func beginRemoval(now: TimeInterval, fadeDuration: TimeInterval = 0.2) {
             guard !removing else { return }
             removing = true
             removalStart = now
             startAlpha = currentAlpha
             targetAlpha = 0
             startTime = now
-            duration = 0.2
+            duration = max(0.05, fadeDuration)
         }
 
         func advance(now: TimeInterval) {
@@ -157,13 +163,49 @@ final class OverlayView: NSView {
 
     deinit { timer?.invalidate() }
 
+    /// 测试/诊断用：当前仍可见的译文文本和位置
+    var visibleTexts: [String] {
+        animatedBlocks.filter { $0.currentAlpha > 0.01 }.map { $0.text }
+    }
+    var visibleRects: [CGRect] {
+        animatedBlocks.filter { $0.currentAlpha > 0.01 }.map { $0.currentRect }
+    }
+
+    /// 立即清空所有译文（切换前台应用/窗口时调用）
+    func clear() {
+        animatedBlocks.removeAll()
+        timer?.invalidate()
+        timer = nil
+        needsDisplay = true
+    }
+
+    /// 焦点输入框出现或移动时，立刻移除压在它上面的旧译文；其他区域译文保留。
+    func applyProtection(_ rects: [CGRect]) {
+        protectedRects = rects
+        guard !rects.isEmpty else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        for block in animatedBlocks where !block.removing && isProtected(block.currentRect) {
+            block.beginRemoval(now: now, fadeDuration: 0.10)
+        }
+        startTimer()
+        needsDisplay = true
+    }
+
+    private func isProtected(_ rect: CGRect) -> Bool {
+        protectedRects.contains { $0.intersects(rect) }
+    }
+
     private func ingest(_ newBlocks: [OverlayBlock]) {
         let now = ProcessInfo.processInfo.systemUptime
+        let fast = fastRemoveOnNextIngest
+        fastRemoveOnNextIngest = false
         advance(now)
         var used = Set<ObjectIdentifier>()
         var next: [AnimatedBlock] = []
 
         for block in newBlocks {
+            // 正在输入的控件内部一律保持原样
+            if isProtected(block.rect) { continue }
             let key = AnimatedBlock.normalizedKey(block.text)
             var best: AnimatedBlock?
             var bestDistance = CGFloat.greatestFiniteMagnitude
@@ -178,16 +220,31 @@ final class OverlayView: NSView {
             }
             if let existing = best {
                 used.insert(ObjectIdentifier(existing))
-                existing.retarget(block, now: now, epsilon: positionEpsilon)
+                // 旧译文如果正压在输入框上，先撤掉，不能让文字动画继续挡住输入内容
+                if isProtected(existing.currentRect) {
+                    existing.beginRemoval(now: now, fadeDuration: 0.10)
+                    next.append(existing)
+                    continue
+                }
+                // 滚动/切页时快速归位，避免译文落后原文一大截；普通移动仍保持平滑跟随
+                let transition: TimeInterval? = fast || bestDistance > 100 ? 0.14 : nil
+                existing.retarget(block, now: now, epsilon: positionEpsilon,
+                                  transitionDuration: transition)
                 next.append(existing)
             } else {
-                next.append(AnimatedBlock(block: block, now: now))
+                next.append(AnimatedBlock(block: block, now: now,
+                                          fadeDuration: fast ? 0.12 : 0.18))
             }
         }
 
         for leftover in animatedBlocks where !used.contains(ObjectIdentifier(leftover)) {
             if leftover.removing { continue }
-            leftover.markMissing(now: now)
+            if fast || isProtected(leftover.currentRect) {
+                // 画面已经切走，或旧译文正好压在输入框上：立即淡出，不再等连续两次漏识别
+                leftover.beginRemoval(now: now, fadeDuration: 0.10)
+            } else {
+                leftover.markMissing(now: now)
+            }
             next.append(leftover)
         }
         animatedBlocks = next
@@ -343,8 +400,23 @@ final class OverlayManager {
                 views[result.displayID] = view
                 onWindowsChanged?()
             }
-            views[result.displayID]?.blocks = result.blocks
+            let view = views[result.displayID]
+            view?.protectedRects = result.protectedRects
+            view?.fastRemoveOnNextIngest = result.fastRemove
+            view?.blocks = result.blocks
             panel.orderFrontRegardless()
+        }
+    }
+
+    func clear() {
+        for view in views.values { view.clear() }
+        views.values.forEach { $0.needsDisplay = true }
+    }
+
+    /// 每轮扫描都同步焦点输入框区域；即使画面变化很小，也会撤掉输入框上的旧译文。
+    func applyProtection(_ rectsByDisplay: [CGDirectDisplayID: [CGRect]]) {
+        for (displayID, rects) in rectsByDisplay {
+            views[displayID]?.applyProtection(rects)
         }
     }
 

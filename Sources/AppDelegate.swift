@@ -11,7 +11,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let translator = TranslationService()
     private let overlay = OverlayManager()
     private let languageWindow = LanguagePackWindowController()
+    private let focusProtector = FocusProtector()
     private lazy var control = ControlWindowController(settings: settings)
+    private var lastFrontWindowID: CGWindowID?
 
     private var statusItem: NSStatusItem!
     private var running = false
@@ -34,6 +36,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         control.onPermission = { [weak self] in self?.openPrivacySettings() }
         control.onLanguagePack = { [weak self] in self?.openLanguageWindow() }
         control.onExcludeApps = { [weak self] in self?.presentExcludedAppsPicker() }
+        control.onFilterMode = { [weak self] mode in self?.applyFilterMode(mode) }
+        control.onKeyboardProtection = { [weak self] in self?.openAccessibilitySettings() }
         overlay.coverBackground = settings.coverBackground
         overlay.onWindowsChanged = { [weak self] in
             self?.scanner.invalidate()
@@ -41,6 +45,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
                                                name: NSApplication.didChangeScreenParametersNotification,
                                                object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(activeAppChanged),
+                                                          name: NSWorkspace.didActivateApplicationNotification,
+                                                          object: nil)
         if CommandLine.arguments.contains("--autostart") {
             Task { await beginScanning() }
         } else {
@@ -183,7 +190,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let intervalItem = NSMenuItem(title: "刷新间隔", action: nil, keyEquivalent: "")
         let intervalMenu = NSMenu()
-        for (index, value) in [0.4, 0.6, 0.8, 1.2, 2.0, 3.0].enumerated() {
+        for (index, value) in Settings.intervalOptions.enumerated() {
             let item = NSMenuItem(title: String(format: "%.1f 秒", value),
                                   action: #selector(selectInterval(_:)), keyEquivalent: "")
             item.target = self
@@ -199,14 +206,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         prepareItem.target = self
         menu.addItem(prepareItem)
 
-        let excludeItem = NSMenuItem(title: "不翻译的软件…", action: #selector(presentExcludedAppsPicker), keyEquivalent: "")
+        let excludeItem = NSMenuItem(title: "软件翻译范围…", action: #selector(presentExcludedAppsPicker), keyEquivalent: "")
         excludeItem.target = self
+        excludeItem.tag = 302
         menu.addItem(excludeItem)
 
         let permissionItem = NSMenuItem(title: "屏幕录制权限", action: #selector(openPrivacySettings), keyEquivalent: "")
         permissionItem.target = self
         permissionItem.tag = 300
         menu.addItem(permissionItem)
+
+        let keyboardItem = NSMenuItem(title: "键盘输入保护…", action: #selector(openAccessibilitySettings), keyEquivalent: "")
+        keyboardItem.target = self
+        keyboardItem.tag = 301
+        menu.addItem(keyboardItem)
 
         menu.addItem(.separator())
 
@@ -248,13 +261,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             coverItem.state = settings.coverBackground ? .on : .off
         }
         if let intervalMenu = menu.item(withTitle: "刷新间隔")?.submenu {
-            let intervals = [0.4, 0.6, 0.8, 1.2, 2.0, 3.0]
             for item in intervalMenu.items {
-                item.state = (intervals[safe: item.tag] == settings.interval) ? .on : .off
+                item.state = (Settings.intervalOptions[safe: item.tag] == settings.interval) ? .on : .off
             }
         }
         if let permissionItem = menu.item(withTag: 300) {
             permissionItem.title = CGPreflightScreenCaptureAccess() ? "屏幕录制权限：已授权" : "屏幕录制权限：未授权（点此设置）"
+        }
+        if let keyboardItem = menu.item(withTag: 301) {
+            keyboardItem.title = FocusProtector.isTrusted ? "键盘输入保护：已启用" : "键盘输入保护：需辅助功能权限"
+        }
+        if let scopeItem = menu.item(withTag: 302) {
+            scopeItem.title = "软件翻译范围：\(settings.appFilterMode.shortName)…"
         }
         if let prepareItem = menu.item(withTitle: "准备翻译语言包…") {
             prepareItem.isEnabled = settings.engine == .local
@@ -302,8 +320,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func selectInterval(_ sender: NSMenuItem) {
-        let intervals = [0.4, 0.6, 0.8, 1.2, 2.0, 3.0]
-        guard let value = intervals[safe: sender.tag] else { return }
+        guard let value = Settings.intervalOptions[safe: sender.tag] else { return }
         settings.interval = value
         if running { startTimer() }
     }
@@ -322,6 +339,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
             NSWorkspace.shared.open(url)
         }
+    }
+
+    @objc private func openAccessibilitySettings() {
+        if !FocusProtector.isTrusted {
+            _ = FocusProtector.requestAccess()
+        }
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func presentAccessibilityPrompt() {
+        let alert = NSAlert()
+        alert.messageText = "开启键盘输入保护？"
+        alert.informativeText = "为了避免译文盖住你正在输入的内容，屏幕翻译需要“辅助功能”权限来识别当前输入框。\n\n不开启也可以正常翻译屏幕，只是输入框内的英文仍可能被译文覆盖。授权后如未立即生效，请重新启动本应用。"
+        alert.addButton(withTitle: "打开系统设置")
+        alert.addButton(withTitle: "暂不启用")
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn {
+            _ = FocusProtector.requestAccess()
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                NSWorkspace.shared.open(url)
+            }
+        }
+    }
+
+    @objc private func activeAppChanged(_ notification: Notification) {
+        guard running else { return }
+        // 任何应用被激活都先撤掉旧译文；包括切回本应用控制窗时，
+        // 否则上一界面的译文会继续压在控制窗口/新界面上。
+        generation += 1
+        overlay.clear()
+        screenStates.removeAll()
+        lastFrontWindowID = nil
+        scanOnce()
     }
 
     @objc private func quitApp() {
@@ -378,6 +430,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         screenStates.removeAll()
         overlay.removeAll()
         scanner.invalidate()
+        if !FocusProtector.isTrusted, !settings.keyboardProtectionPrompted {
+            settings.keyboardProtectionPrompted = true
+            presentAccessibilityPrompt()
+        }
         startTimer()
         updateStatusIcon()
         scanOnce()
@@ -407,13 +463,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func startTimer() {
         timer?.invalidate()
-        let interval = max(0.4, settings.interval)
+        let interval = max(0.1, settings.interval)
         let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.scanOnce()
             }
         }
-        timer.tolerance = 0.2
+        timer.tolerance = min(0.2, interval * 0.5)
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
@@ -431,8 +487,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// 按前后顺序把屏幕上的窗口换算成本地坐标，供 OCR 判断文字属于哪个应用
     private func windowRegions(for shot: DisplayShot) -> [WindowRegion] {
-        let excludedIDs = Set(settings.excludedBundleIDs)
-        guard !excludedIDs.isEmpty else { return [] }
         let primaryScreen = NSScreen.screens.first { $0.frame.origin == .zero } ?? NSScreen.screens.first
         let primaryHeight = primaryScreen?.frame.height ?? shot.screenFrame.height
         let screenBounds = CGRect(origin: .zero, size: shot.pointSize)
@@ -444,7 +498,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let alpha = (window[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
             guard alpha > 0.05 else { continue }
             let ownerPID = (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
-            if ownerPID == getpid() { continue }
             let x = (b["X"] as? NSNumber)?.doubleValue ?? 0
             let y = (b["Y"] as? NSNumber)?.doubleValue ?? 0
             let width = (b["Width"] as? NSNumber)?.doubleValue ?? 0
@@ -456,12 +509,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                width: cocoaRect.width,
                                height: cocoaRect.height)
             let clipped = local.intersection(screenBounds)
-            if !clipped.isNull, clipped.width > 1, clipped.height > 1 {
-                let bundle = ownerPID.flatMap { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
-                regions.append(WindowRegion(rect: clipped,
-                                            isExcluded: bundle.map { excludedIDs.contains($0) } ?? false))
+            guard !clipped.isNull, clipped.width > 1, clipped.height > 1 else { continue }
+
+            if ownerPID == getpid() {
+                // 自己应用的窗口（控制窗、软件选择面板等）都挡住，避免把自己的设置界面也翻译。
+                // 覆盖层 NSPanel 是 layer 1，直接跳过，否则整屏都会被当成“不翻译”。
+                if layer != 1, clipped.width > 30, clipped.height > 30 {
+                    regions.append(WindowRegion(rect: clipped, isExcluded: true))
+                }
+                continue
             }
+
+            let bundle = ownerPID.flatMap { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
+            regions.append(WindowRegion(rect: clipped,
+                                        isExcluded: !settings.shouldTranslate(bundleID: bundle)))
         }
+        // 没有任何普通窗口覆盖的地方就是桌面背景；Finder 是否被勾选决定桌面能否翻译。
+        let desktopEnabled = settings.shouldTranslate(bundleID: "com.apple.finder")
+        regions.append(WindowRegion(rect: screenBounds, isExcluded: !desktopEnabled))
         return regions
     }
 
@@ -482,6 +547,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return false
     }
 
+    /// 当前前台普通窗口的 CGWindowID；自己应用的窗口不算
+    private func frontmostWindowID() -> CGWindowID? {
+        // 不能只在“前台应用不是自己”时判断：控制窗口可能正挡在屏幕前面。
+        // 直接取窗口栈里最靠前的、不属于本应用的普通窗口，作为当前被翻译内容所属的窗口。
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+        for window in list {
+            guard let layer = window[kCGWindowLayer as String] as? Int, layer >= 0, layer <= 8,
+                  let number = (window[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  let owner = (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  owner != getpid() else { continue }
+            let alpha = (window[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
+            guard alpha > 0.05,
+                  let b = window[kCGWindowBounds as String] as? [String: Any],
+                  (b["Width"] as? NSNumber)?.doubleValue ?? 0 > 20,
+                  (b["Height"] as? NSNumber)?.doubleValue ?? 0 > 20 else { continue }
+            return number
+        }
+        return nil
+    }
+
+    /// 把辅助功能返回的全局坐标（左上角原点）换算成某块屏幕的局部坐标
+    private func localRects(fromQuartz rect: CGRect, for shot: DisplayShot) -> CGRect? {
+        let primaryScreen = NSScreen.screens.first { $0.frame.origin == .zero } ?? NSScreen.screens.first
+        let primaryHeight = primaryScreen?.frame.height ?? shot.screenFrame.height
+        let cocoa = CGRect(x: rect.minX,
+                           y: primaryHeight - rect.maxY,
+                           width: rect.width,
+                           height: rect.height)
+        let local = CGRect(x: cocoa.minX - shot.screenFrame.minX,
+                           y: shot.screenFrame.maxY - cocoa.maxY,
+                           width: cocoa.width,
+                           height: cocoa.height)
+        let clipped = local.intersection(CGRect(origin: .zero, size: shot.pointSize))
+        guard !clipped.isNull, clipped.width > 2, clipped.height > 2 else { return nil }
+        return clipped
+    }
+
     func scanOnce() {
         guard running, !busy else { return }
         if Self.hasBlockingSystemUI() {
@@ -489,6 +591,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             screenStates.removeAll()
             return
         }
+        // 前台窗口变了（同一应用内切窗口，或从别的应用切回来）就立刻清空旧界面译文。
+        // 通知会在应用切换时先清一次；这里再按窗口 ID 兜底，覆盖同一应用内切窗口的情况。
+        let frontID = frontmostWindowID()
+        if let frontID, let previous = lastFrontWindowID, previous != frontID {
+            STLog.log("front window changed \(previous) -> \(frontID), clearing overlay")
+            overlay.clear()
+            screenStates.removeAll()
+        }
+        lastFrontWindowID = frontID
+
         busy = true
         let currentGeneration = generation
         let source = settings.source
@@ -527,6 +639,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
 
+            let focusRegions = focusProtector.focusedEditableRegions()
+            let protectedByDisplay = Dictionary(uniqueKeysWithValues: shots.map { shot in
+                let rects = focusRegions.compactMap { localRects(fromQuartz: $0.rect, for: shot) }
+                return (shot.displayID, rects)
+            })
+            overlay.applyProtection(protectedByDisplay)
+            if !focusRegions.isEmpty {
+                STLog.log("focus protected regions=\(protectedByDisplay.mapValues { $0.count })")
+            }
+
             let changed = shots.filter { shot in
                 guard let state = statesSnapshot[shot.displayID] else { return true }
                 if state.hash == shot.hash { return false }
@@ -535,6 +657,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             STLog.log("scan: shots=\(shots.count) changed=\(changed.count)")
             if changed.isEmpty { return }
 
+            let sceneFastByDisplay = Dictionary(uniqueKeysWithValues: shots.map { shot in
+                let fast = statesSnapshot[shot.displayID].map {
+                    Self.sceneChanged(old: $0.thumbnail, new: shot.thumbnail)
+                } ?? false
+                return (shot.displayID, fast)
+            })
+            STLog.log("scene fast=\(sceneFastByDisplay)")
             let windowRegionsByDisplay = Dictionary(uniqueKeysWithValues: shots.map { shot in
                 (shot.displayID, windowRegions(for: shot))
             })
@@ -542,7 +671,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 changed.map { shot in
                     autoreleasepool {
                         (shot, analyzer.analyze(shot: shot, source: source, target: target,
-                                                windowRegions: windowRegionsByDisplay[shot.displayID] ?? []))
+                                                windowRegions: windowRegionsByDisplay[shot.displayID] ?? [],
+                                                protectedRects: protectedByDisplay[shot.displayID] ?? []))
                     }
                 }
             }.value
@@ -621,7 +751,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 results.append(ScreenResult(displayID: shot.displayID,
                                             screenFrame: shot.screenFrame,
                                             blocks: blocks,
-                                            hash: shot.hash))
+                                            hash: shot.hash,
+                                            fastRemove: sceneFastByDisplay[shot.displayID] ?? false,
+                                            protectedRects: protectedByDisplay[shot.displayID] ?? []))
             }
 
             DispatchQueue.main.async { [weak self] in
@@ -634,6 +766,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
         }
+    }
+
+    /// 大幅画面变化：滚动、翻页、切标签、拖动窗口等。用于立即撤掉旧译文，避免残影。
+    private static func sceneChanged(old: [UInt8], new: [UInt8]) -> Bool {
+        guard old.count == new.count, old.count > 0 else { return true }
+        var changedPixels = 0
+        for index in old.indices where abs(Int(old[index]) - Int(new[index])) >= 20 {
+            changedPixels += 1
+        }
+        // 320x200 缩略图中 16% 以上的像素明显变化，视为场景切换；普通光标/文字输入远低于此值
+        return Double(changedPixels) / Double(old.count) > 0.16
     }
 
     private static func thumbnailDiffers(old: [UInt8], new: [UInt8]) -> Bool {
@@ -679,8 +822,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             seen.insert(id)
             apps.append((id, app.localizedName ?? id))
         }
-        // 已排除但当前没运行的软件也要列出来，方便取消勾选
-        for id in settings.excludedBundleIDs where !seen.contains(id) {
+        // 桌面背景属于 Finder；单独列出，方便控制桌面是否翻译。
+        if !seen.contains("com.apple.finder") {
+            seen.insert("com.apple.finder")
+            apps.append(("com.apple.finder", "桌面（Finder）"))
+        } else if let index = apps.firstIndex(where: { $0.0 == "com.apple.finder" }) {
+            apps[index].1 = "桌面（Finder）"
+        }
+        // 已勾选但当前没运行的软件也列出来，方便取消勾选
+        for id in settings.selectedBundleIDs where !seen.contains(id) {
             seen.insert(id)
             var name = id
             if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
@@ -691,43 +841,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         apps.sort { $0.1.localizedStandardCompare($1.1) == .orderedAscending }
 
-        guard !apps.isEmpty else {
-            let alert = NSAlert()
-            alert.messageText = "没有可选择的软件"
-            alert.informativeText = "目前没有正在运行的普通窗口应用。先打开需要排除的软件，再回来设置。"
-            alert.runModal()
-            return
-        }
-
+        let mode = settings.appFilterMode
         let alert = NSAlert()
-        alert.messageText = "选择不翻译的软件"
-        alert.informativeText = "勾选后，这些应用的窗口不会被截取，也不会出现译文。"
-        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 380, height: 260))
+        alert.messageText = mode == .exclude ? "选择不翻译的软件" : "选择只翻译的软件"
+        alert.informativeText = mode == .exclude
+            ? "勾选的软件不会被翻译；未勾选的软件正常翻译。勾选“桌面（Finder）”可关闭桌面背景翻译。"
+            : "只有勾选的软件会被翻译；其他软件和桌面都会被忽略。勾选“桌面（Finder）”可翻译桌面背景。"
+        let pickerWidth: CGFloat = 400
+        let pickerHeight: CGFloat = 300
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: pickerWidth, height: pickerHeight))
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: pickerWidth, height: pickerHeight - 38))
         scroll.hasVerticalScroller = true
         scroll.borderType = .bezelBorder
         scroll.drawsBackground = false
-        let docHeight = max(260, CGFloat(apps.count) * 26 + 8)
-        let doc = FlippedView(frame: NSRect(x: 0, y: 0, width: 360, height: docHeight))
-        let selected = Set(settings.excludedBundleIDs)
+        let docHeight = max(scroll.frame.height, CGFloat(apps.count) * 26 + 8)
+        let doc = FlippedView(frame: NSRect(x: 0, y: 0, width: pickerWidth - 16, height: docHeight))
+        let selected = Set(settings.selectedBundleIDs)
         var boxes: [NSButton] = []
         for (index, item) in apps.enumerated() {
             let box = NSButton(checkboxWithTitle: item.1, target: nil, action: nil)
-            box.frame = NSRect(x: 8, y: CGFloat(index) * 26 + 3, width: 330, height: 22)
+            box.frame = NSRect(x: 8, y: CGFloat(index) * 26 + 3, width: pickerWidth - 30, height: 22)
             box.state = selected.contains(item.0) ? .on : .off
             box.tag = index
             doc.addSubview(box)
             boxes.append(box)
         }
         scroll.documentView = doc
-        alert.accessoryView = scroll
+        container.addSubview(scroll)
+
+        let invert = NSButton(title: "反转勾选", target: nil, action: nil)
+        invert.bezelStyle = .rounded
+        invert.frame = NSRect(x: pickerWidth - 112, y: pickerHeight - 32, width: 96, height: 26)
+        let checker = ChecklistInverter(boxes: boxes)
+        invert.target = checker
+        invert.action = #selector(ChecklistInverter.invert(_:))
+        container.addSubview(invert)
+        let hint = NSTextField(labelWithString: "勾选后，下面的保存按钮生效")
+        hint.font = .systemFont(ofSize: 11)
+        hint.textColor = .secondaryLabelColor
+        hint.frame = NSRect(x: 0, y: pickerHeight - 30, width: pickerWidth - 120, height: 20)
+        container.addSubview(hint)
+        alert.accessoryView = container
         alert.addButton(withTitle: "保存")
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
-        let newSelection = boxes.compactMap { box -> String? in
+        settings.selectedBundleIDs = boxes.compactMap { box -> String? in
             box.state == .on ? apps[safe: box.tag]?.0 : nil
         }
-        settings.excludedBundleIDs = newSelection
+        scanner.invalidate()
+        translationCache.removeAll()
+        if running { restartIfRunning() }
+        control.refreshSettings()
+    }
+
+    private func applyFilterMode(_ mode: AppFilterMode) {
+        guard mode != settings.appFilterMode else { return }
+        settings.appFilterMode = mode
         scanner.invalidate()
         translationCache.removeAll()
         if running { restartIfRunning() }
@@ -798,6 +968,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 extension Array {
     subscript(safe index: Int) -> Element? {
         indices.contains(index) ? self[index] : nil
+    }
+}
+
+/// 软件选择面板的“反转勾选”按钮；勾选状态反转后，点保存才会真正生效。
+final class ChecklistInverter: NSObject {
+    private let boxes: [NSButton]
+
+    init(boxes: [NSButton]) {
+        self.boxes = boxes
+        super.init()
+    }
+
+    @objc func invert(_ sender: Any?) {
+        for box in boxes {
+            box.state = box.state == .on ? .off : .on
+        }
     }
 }
 

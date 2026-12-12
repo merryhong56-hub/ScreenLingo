@@ -62,6 +62,10 @@ struct ScreenResult {
     let screenFrame: CGRect
     let blocks: [OverlayBlock]
     let hash: UInt64
+    /// 画面发生大幅变化（滚动、切页、切标签）时，未匹配的旧译文立即移除，避免残影
+    let fastRemove: Bool
+    /// 当前焦点输入框的区域（屏幕局部坐标）；这些区域不画译文
+    let protectedRects: [CGRect]
 }
 
 /// RGBA8（sRGB）像素缓冲，第一行对应图像顶部

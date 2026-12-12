@@ -11,7 +11,10 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
     private var targetPopup: NSPopUpButton!
     private var enginePopup: NSPopUpButton!
     private var coverCheckbox: NSButton!
+    private var filterModePopup: NSPopUpButton!
+    private var excludeButton: NSButton!
     private var excludedLabel: NSTextField!
+    private var keyboardLabel: NSTextField!
 
     var onToggle: (() -> Void)?
     var onSource: ((AppLanguage) -> Void)?
@@ -21,6 +24,8 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
     var onPermission: (() -> Void)?
     var onLanguagePack: (() -> Void)?
     var onExcludeApps: (() -> Void)?
+    var onFilterMode: ((AppFilterMode) -> Void)?
+    var onKeyboardProtection: (() -> Void)?
 
     init(settings: Settings) {
         self.settings = settings
@@ -53,13 +58,25 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
         targetPopup?.selectItem(withTitle: settings.target.name)
         enginePopup?.selectItem(withTitle: settings.engine.name)
         coverCheckbox?.state = settings.coverBackground ? .on : .off
-        let excluded = settings.excludedBundleIDs.count
-        excludedLabel?.stringValue = excluded == 0 ? "所有窗口都会翻译" : "已排除 \(excluded) 个应用"
-        excludedLabel?.textColor = excluded == 0 ? .secondaryLabelColor : .systemOrange
+        let selected = settings.selectedBundleIDs.count
+        switch settings.appFilterMode {
+        case .exclude:
+            excludedLabel?.stringValue = selected == 0 ? "所有窗口都会翻译" : "已排除 \(selected) 个应用"
+            excludedLabel?.textColor = selected == 0 ? .secondaryLabelColor : .systemOrange
+            excludeButton?.title = "选择不翻译的软件…"
+        case .include:
+            excludedLabel?.stringValue = selected == 0 ? "未勾选任何软件，只按桌面设置翻译" : "只翻译勾选的 \(selected) 个应用"
+            excludedLabel?.textColor = selected == 0 ? .systemOrange : .systemGreen
+            excludeButton?.title = "选择只翻译的软件…"
+        }
+        filterModePopup?.selectItem(withTitle: settings.appFilterMode.name)
+        let trusted = FocusProtector.isTrusted
+        keyboardLabel?.stringValue = trusted ? "键盘输入保护：已启用" : "键盘输入保护：需要辅助功能权限"
+        keyboardLabel?.textColor = trusted ? .systemGreen : .systemOrange
     }
 
     private func build() {
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 480),
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 610),
                             styleMask: [.titled, .closable],
                             backing: .buffered, defer: false)
         panel.title = "屏幕翻译"
@@ -128,7 +145,10 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
         packButton.bezelStyle = .rounded
         stack.addArrangedSubview(packButton)
 
-        let excludeButton = NSButton(title: "选择不翻译的软件…", target: self, action: #selector(openExcludeApps))
+        filterModePopup = makePopup(AppFilterMode.allCases.map { $0.name }, action: #selector(filterModeChanged))
+        stack.addArrangedSubview(row("软件范围", filterModePopup))
+
+        excludeButton = NSButton(title: "选择不翻译的软件…", target: self, action: #selector(openExcludeApps))
         excludeButton.bezelStyle = .rounded
         stack.addArrangedSubview(excludeButton)
 
@@ -136,6 +156,15 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
         excludedLabel.font = .systemFont(ofSize: 11)
         excludedLabel.textColor = .secondaryLabelColor
         stack.addArrangedSubview(excludedLabel)
+
+        let keyboardButton = NSButton(title: "键盘输入保护…", target: self, action: #selector(openKeyboardProtection))
+        keyboardButton.bezelStyle = .rounded
+        stack.addArrangedSubview(keyboardButton)
+
+        keyboardLabel = NSTextField(labelWithString: "键盘输入保护：需要辅助功能权限")
+        keyboardLabel.font = .systemFont(ofSize: 11)
+        keyboardLabel.textColor = .systemOrange
+        stack.addArrangedSubview(keyboardLabel)
 
         let footer = NSTextField(wrappingLabelWithString: "首次使用需在系统弹窗中允许“屏幕录制”。\n语言和引擎也可能出现在菜单栏图标里；若图标被刘海挡住，点 Dock 图标即可回到这个窗口。")
         footer.font = .systemFont(ofSize: 11)
@@ -192,4 +221,12 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
     @objc private func openLanguagePack() { onLanguagePack?() }
 
     @objc private func openExcludeApps() { onExcludeApps?() }
+
+    @objc private func filterModeChanged() {
+        let index = filterModePopup.indexOfSelectedItem
+        guard AppFilterMode.allCases.indices.contains(index) else { return }
+        onFilterMode?(AppFilterMode.allCases[index])
+    }
+
+    @objc private func openKeyboardProtection() { onKeyboardProtection?() }
 }

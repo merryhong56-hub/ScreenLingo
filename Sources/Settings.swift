@@ -125,8 +125,31 @@ enum EngineKind: String {
     }
 }
 
+/// 软件列表的两种筛选方式：黑名单（不翻译勾选的应用）或白名单（只翻译勾选的应用）。
+enum AppFilterMode: String, CaseIterable {
+    case exclude
+    case include
+
+    var name: String {
+        switch self {
+        case .exclude: return "不翻译勾选的软件"
+        case .include: return "只翻译勾选的软件"
+        }
+    }
+
+    var shortName: String {
+        switch self {
+        case .exclude: return "排除勾选"
+        case .include: return "只翻勾选"
+        }
+    }
+}
+
 final class Settings {
     static let shared = Settings()
+
+    /// 菜单里可选的刷新间隔；0.1 秒是允许的最小值
+    static let intervalOptions: [Double] = [0.1, 0.2, 0.4, 0.6, 0.8, 1.2, 2.0, 3.0]
     private let defaults = UserDefaults.standard
 
     private enum Key {
@@ -137,6 +160,9 @@ final class Settings {
         static let interval = "refreshInterval"
         static let onlineConsent = "onlineConsent"
         static let excludedApps = "excludedApps"
+        static let selectedApps = "selectedApps"
+        static let appFilterMode = "appFilterMode"
+        static let keyboardProtectionPrompted = "keyboardProtectionPrompted"
     }
 
     private init() {}
@@ -176,15 +202,51 @@ final class Settings {
     var interval: Double {
         get {
             let value = defaults.double(forKey: Key.interval)
-            return value == 0 ? 0.6 : value
+            let resolved = value == 0 ? 0.6 : value
+            return min(3.0, max(0.1, resolved))
         }
-        set { defaults.set(newValue, forKey: Key.interval) }
+        set { defaults.set(min(3.0, max(0.1, newValue)), forKey: Key.interval) }
     }
 
-    /// 不需要翻译的应用（Bundle Identifier）
-    var excludedBundleIDs: [String] {
-        get { defaults.stringArray(forKey: Key.excludedApps) ?? [] }
-        set { defaults.set(newValue, forKey: Key.excludedApps) }
+    var keyboardProtectionPrompted: Bool {
+        get { defaults.bool(forKey: Key.keyboardProtectionPrompted) }
+        set { defaults.set(newValue, forKey: Key.keyboardProtectionPrompted) }
+    }
+
+    /// 软件筛选方式。旧版本的 excludedApps 默认按黑名单解释，升级后行为不变。
+    var appFilterMode: AppFilterMode {
+        get {
+            if let raw = defaults.string(forKey: Key.appFilterMode),
+               let value = AppFilterMode(rawValue: raw) {
+                return value
+            }
+            return .exclude
+        }
+        set { defaults.set(newValue.rawValue, forKey: Key.appFilterMode) }
+    }
+
+    /// 勾选的软件（白名单/黑名单共用）。首次升级时从旧的 excludedApps 迁移。
+    var selectedBundleIDs: [String] {
+        get {
+            if let list = defaults.stringArray(forKey: Key.selectedApps) {
+                return list
+            }
+            return defaults.stringArray(forKey: Key.excludedApps) ?? []
+        }
+        set { defaults.set(newValue, forKey: Key.selectedApps) }
+    }
+
+    /// 判断某个应用是否应该翻译。未知应用按桌面/Finder 处理；
+    /// 黑名单模式默认翻译，白名单模式默认不翻译。
+    func shouldTranslate(bundleID: String?) -> Bool {
+        let selected = Set(selectedBundleIDs)
+        let identifier = bundleID ?? ""
+        switch appFilterMode {
+        case .exclude:
+            return !selected.contains(identifier)
+        case .include:
+            return selected.contains(identifier)
+        }
     }
 
     var onlineConsentGiven: Bool {

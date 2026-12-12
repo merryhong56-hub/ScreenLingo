@@ -4,6 +4,39 @@ import Vision
 import NaturalLanguage
 
 final class TextAnalyzer {
+    /// 系统自带的英文词典（macOS 的 /usr/share/dict/words 是标准词典）。
+    /// 用来拒绝“中文界面被英文 OCR 误识别成拉丁字母”的伪英文行。
+    private static let englishWords: Set<String> = {
+        for path in ["/usr/share/dict/words", "/usr/share/dict/web2"] {
+            if let text = try? String(contentsOfFile: path, encoding: .utf8) {
+                let words = text.split(whereSeparator: { $0 == "\n" || $0 == "\r" })
+                return Set(words.map { $0.lowercased() })
+            }
+        }
+        return []
+    }()
+
+    private static let commonEnglishWords: Set<String> = [
+        "ok", "okay", "yes", "no", "on", "off", "up", "down", "back", "next", "done",
+        "file", "edit", "view", "help", "open", "close", "save", "cancel", "delete", "quit",
+        "copy", "paste", "cut", "undo", "redo", "search", "find", "replace", "select",
+        "click", "type", "input", "output", "read", "write", "show", "hide", "add", "remove",
+        "menu", "window", "button", "icon", "tab", "page", "panel", "list", "item", "option",
+        "setting", "settings", "privacy", "security", "permission", "account", "login", "password",
+        "system", "general", "display", "keyboard", "mouse", "network", "internet", "screen",
+        "language", "font", "text", "color", "style", "format", "size", "image", "video", "audio",
+        "welcome", "continue", "start", "stop", "play", "pause", "resume", "retry", "refresh",
+        "download", "upload", "install", "update", "version", "release", "readme", "help",
+        "apple", "safari", "finder", "chrome", "firefox", "github", "google", "doubao",
+        "html", "http", "https", "url", "pdf", "api", "cpu", "gpu", "ram", "usb", "wifi", "macos",
+        "ai", "app", "apps", "pro", "max", "mini", "plus", "beta", "alpha", "free", "premium"
+    ]
+
+    private static let knownAcronyms: Set<String> = [
+        "ai", "ui", "ux", "pdf", "html", "http", "https", "url", "api", "cpu", "gpu", "ram",
+        "usb", "wifi", "ok", "id", "ip", "os", "pc", "tv", "app", "apps", "macos", "ios"
+    ]
+
     /// 自动检测时 Vision 尝试的语种
     private let autoVisionLanguages = [
         "en-US", "zh-Hans", "zh-Hant", "ja-JP", "ko-KR",
@@ -11,7 +44,8 @@ final class TextAnalyzer {
     ]
 
     func analyze(shot: DisplayShot, source: AppLanguage, target: AppLanguage,
-                 windowRegions: [WindowRegion] = []) -> [RecognizedLine] {
+                 windowRegions: [WindowRegion] = [],
+                 protectedRects: [CGRect] = []) -> [RecognizedLine] {
         var lines: [RecognizedLine] = []
 
         let request = VNRecognizeTextRequest()
@@ -74,6 +108,8 @@ final class TextAnalyzer {
             guard !clamped.isNull, clamped.width > 3, clamped.height > 3 else { continue }
             // 找到这一点最上层的窗口；如果属于“不翻译的软件”就跳过
             let center = CGPoint(x: clamped.midX, y: clamped.midY)
+            // 用户正在输入的输入框/文本区不翻译，保留原文和光标
+            if protectedRects.contains(where: { $0.contains(center) }) { continue }
             if let topRegion = windowRegions.first(where: { $0.rect.contains(center) }),
                topRegion.isExcluded { continue }
 
@@ -130,6 +166,12 @@ final class TextAnalyzer {
         let hasCJK = containsCJK(text)
         if hasCJK && (source == .english || source == .auto) { return false }
 
+        // 只接受“像正常英文”的文本。英文 OCR 面对中文界面时会把笔画误识别成
+        // 拉丁字母碎片（如 “MINFI ES”），这些伪英文即使能翻译也会把中文界面盖乱。
+        if source == .english || source == .auto {
+            guard looksLikeClearEnglish(text) else { return false }
+        }
+
         // 含等号基本就是公式
         if text.contains("=") { return false }
 
@@ -154,6 +196,106 @@ final class TextAnalyzer {
         let hasTwoWords = words.filter { $0.count >= 2 }.count >= 2
         let tinyUI = ["yes", "no", "ok", "on", "off"].contains(text.trimmingCharacters(in: .whitespaces).lowercased())
         return hasLongWord || hasTwoWords || tinyUI
+    }
+
+    /// 判断 OCR 文本是否像正常英文：必须有可识别的英文单词，且不能有明显伪英文碎片。
+    /// 这是“只翻译特征明显的英文”的第二道闸门，主要拦截中文界面的英文 OCR 误识别。
+    private func looksLikeClearEnglish(_ text: String) -> Bool {
+        // 任何非 ASCII 的字母（例如带音标的拉丁字母、希腊字母）都不算清晰英文
+        for scalar in text.unicodeScalars {
+            if CharacterSet.letters.contains(scalar), !(65...90).contains(scalar.value), !(97...122).contains(scalar.value) {
+                return false
+            }
+        }
+
+        let rawWords = text.split { !$0.isLetter && !$0.isNumber }
+        guard !rawWords.isEmpty else { return false }
+        var recognized = 0
+        var total = 0
+        for raw in rawWords {
+            let original = String(raw)
+            let word = original.lowercased()
+            if word.count <= 1 { continue }
+            total += 1
+            if word.allSatisfy({ $0.isNumber }) { continue }
+
+            let isCommon = Self.commonEnglishWords.contains(word)
+
+            // 全大写碎片：只有已知缩写才放行，避免 “AI QUE”“MINFI ES” 这类误识别
+            if original.count >= 2, original == original.uppercased(),
+               !isCommon, !Self.knownAcronyms.contains(word) {
+                return false
+            }
+            // 中间带大写的混合大小写（HUi/AutoSi）通常也是 OCR 碎片；
+            // 已知软件名（GitHub/TextEdit/iPhone）和常见词除外
+            if original.count >= 3, original.dropFirst().contains(where: { $0.isUppercase }),
+               !isCommon, !Self.commonEnglishWords.contains(word) {
+                return false
+            }
+
+            if isCommon || Self.englishWords.contains(word) {
+                recognized += 1
+                continue
+            }
+            // 允许常见词形变化：复数、过去式、进行时、副词
+            if word.count >= 2 {
+                let stem = String(word.dropLast())
+                if Self.englishWords.contains(stem) {
+                    recognized += 1
+                    continue
+                }
+            }
+            if word.count >= 3 {
+                let stem = String(word.dropLast(2))
+                if Self.englishWords.contains(stem) {
+                    recognized += 1
+                    continue
+                }
+            }
+            if word.count >= 4 {
+                let stem = String(word.dropLast(3))
+                if Self.englishWords.contains(stem) {
+                    recognized += 1
+                    continue
+                }
+                if word.hasSuffix("ies") {
+                    let plural = String(word.dropLast(3)) + "y"
+                    if Self.englishWords.contains(plural) {
+                        recognized += 1
+                        continue
+                    }
+                }
+            }
+            if word.count >= 5, word.hasSuffix("ing") {
+                let base = String(word.dropLast(3))
+                if Self.englishWords.contains(base) || Self.englishWords.contains(base + "e") {
+                    recognized += 1
+                    continue
+                }
+            }
+            if word.count >= 4, word.hasSuffix("ed") {
+                let base = String(word.dropLast(2))
+                if Self.englishWords.contains(base) || Self.englishWords.contains(base + "e") {
+                    recognized += 1
+                    continue
+                }
+            }
+            if word.count >= 4, word.hasSuffix("ly") {
+                let base = String(word.dropLast(2))
+                if Self.englishWords.contains(base) {
+                    recognized += 1
+                    continue
+                }
+            }
+            return false
+        }
+        // 只有一个词时，四字母以下的生僻词多半是图标/角标碎片；常见 UI 单词除外。
+        if total == 1, let single = rawWords.first(where: { $0.count > 1 }) {
+            let lower = String(single).lowercased()
+            if !Self.commonEnglishWords.contains(lower), lower.count < 5 { return false }
+        }
+        // 所有单词都必须是已知英文/已知缩写；短字母碎片会在上面被拒绝。
+        return total > 0 && recognized == total
     }
 
     private func isTechnicalToken(_ text: String) -> Bool {
