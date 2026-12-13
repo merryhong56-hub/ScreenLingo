@@ -103,3 +103,12 @@
 5. 回到主窗口点“开始屏幕翻译”。
 
 模型文件不放进 DMG，避免安装包超过 1 GB；本机已下载并加载。换机时可从 `https://hf-mirror.com/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf` 下载后用 Bionic 加载。
+
+## 发布文件
+
+- `ScreenLingo-1.4.0.dmg`：推荐安装包。
+- `ScreenLingo-1.4.0.zip`：应用压缩包。
+- `ScreenLingo-1.4.0-源码.zip`：当前 Git 标签 `v1.4.0` 的源码快照。
+- `ScreenLingo-1.4.0-全部资料.zip`：源码、安装包、版本说明、Windows 报告、运行配置备份和根 README 的完整归档。
+- `Windows参考项目-部署与测试报告.md`：Parallels Windows 11 ARM 虚拟机部署与验证记录。
+- `SHA256.txt`：DMG、ZIP、源码包和全部资料包的 SHA256。
