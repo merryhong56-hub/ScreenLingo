@@ -48,4 +48,4 @@ Download `ScreenLingo-1.3.0.zip`, unzip and place `ScreenLingo.app` in `/Applica
 
 ---
 
-SHA256: `待生成`
+SHA256: `6bb8ad6ddfeb4e8a6dd51731bcd4f0b62284a6495af0db945a961f0c19e9a295`
