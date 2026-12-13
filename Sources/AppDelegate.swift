@@ -1037,6 +1037,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 do {
                     let result = try await translator.translate(texts: texts, from: sourceCode,
                                                                  to: target.code, mode: engine)
+                    guard !Task.isCancelled, self.generation == currentGeneration, !self.isPaused else { return }
                     store(result, sourceCode: sourceCode)
                 } catch {
                     // 一个语言组失败不应该让整个实时会话停掉。先尝试逐条降级，
@@ -1048,6 +1049,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         do {
                             let result = try await translator.translate(texts: [text], from: sourceCode,
                                                                          to: target.code, mode: engine)
+                            guard !Task.isCancelled, self.generation == currentGeneration, !self.isPaused else { return }
                             store(result, sourceCode: sourceCode)
                         } catch {
                             STLog.log("line translation failed: \(error.localizedDescription)")
