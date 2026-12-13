@@ -81,7 +81,10 @@ final class TextAnalyzer {
 
         for observation in observations {
             guard let candidate = observation.topCandidates(1).first else { continue }
-            guard candidate.confidence >= 0.2 else { continue }
+            // 英文源下低置信度行多是中文界面/已翻译覆盖层被 OCR 拆出的伪英文碎片；
+            // 真正清晰的英文行通常置信度接近 1.0。自动检测仍保留 0.2 的宽容门槛。
+            let minConfidence: Float = (source == .english ? 0.55 : 0.2)
+            guard candidate.confidence >= minConfidence else { continue }
 
             let raw = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
             let lineCount = max(1, raw.components(separatedBy: .newlines).filter {
@@ -257,10 +260,13 @@ final class TextAnalyzer {
         return hasLongWord || hasTwoWords || tinyUI
     }
 
-    /// 判断 OCR 文本是否像正常英文：必须有可识别的英文单词，且不能有明显伪英文碎片。
-    /// 这是“只翻译特征明显的英文”的第二道闸门，主要拦截中文界面的英文 OCR 误识别。
+    /// 判断 OCR 文本是否像正常英文。
+    /// 旧实现要求“每个词都在系统词典里”，会把 ProRes、HEIF、C15、FX/DX、Pixel-shift
+    /// 这类正常技术文本整行拒掉，导致长段落里只有第一行被翻译。现在改为“英文句子特征”
+    /// 打分：足够多的拉丁词 + 常见功能词/词典词，允许产品名、型号、缩写和数字混排；
+    /// 仍然拒绝短小的伪英文碎片和中日韩/西里尔文字。
     private func looksLikeClearEnglish(_ text: String) -> Bool {
-        // 任何非 ASCII 的字母（带音标的拉丁字母、希腊字母等）都不算清晰英文。
+        // 任何非 ASCII 的字母（带音标的拉丁字母、希腊字母、西里尔字母等）都不算清晰英文。
         for scalar in text.unicodeScalars {
             if CharacterSet.letters.contains(scalar),
                !(65...90).contains(scalar.value), !(97...122).contains(scalar.value) {
@@ -270,74 +276,50 @@ final class TextAnalyzer {
 
         let rawWords = text.split { !$0.isLetter && !$0.isNumber }
         guard !rawWords.isEmpty else { return false }
-        var total = 0
-        var known = 0
-        var plausible = 0
-        var suspicious = 0
-        var singleWord: String?
+        let words = rawWords.map { String($0).lowercased() }
+        let letterWords = words.filter { word in word.contains { $0.isLetter } }
+        guard !letterWords.isEmpty else { return false }
 
-        for raw in rawWords {
-            let original = String(raw)
-            let word = original.lowercased()
-            if word.count <= 1 { continue }
-            total += 1
-            if word.allSatisfy({ $0.isNumber }) { continue }
+        let latin = text.unicodeScalars.filter { scalar in
+            (65...90).contains(scalar.value) || (97...122).contains(scalar.value)
+        }.count
+        let visible = text.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) }.count
+        guard latin >= 3, Double(latin) / Double(max(visible, 1)) >= 0.45 else { return false }
 
-            if Self.commonEnglishWords.contains(word)
-                || Self.englishWords.contains(word)
-                || Self.knownAcronyms.contains(word) {
-                known += 1
-                continue
-            }
+        let functionWords: Set<String> = [
+            "a", "an", "the", "and", "or", "to", "of", "in", "on", "at", "by", "for", "with",
+            "from", "into", "over", "after", "before", "between", "through", "during",
+            "is", "are", "was", "were", "be", "been", "being", "can", "could", "will", "would",
+            "should", "may", "might", "must", "has", "have", "had", "do", "does", "did",
+            "it", "its", "this", "that", "these", "those", "there", "their", "they", "them",
+            "you", "your", "we", "our", "he", "she", "his", "her", "i", "my", "me",
+            "as", "than", "then", "also", "not", "no", "all", "any", "each", "some", "other",
+            "more", "most", "when", "where", "which", "who", "what", "how", "why",
+            "use", "used", "using", "see", "available", "requires", "required", "keep", "keeps"
+        ]
+        let functionCount = words.filter { functionWords.contains($0) }.count
+        let knownCount = words.filter { Self.commonEnglishWords.contains($0) || Self.englishWords.contains($0) }.count
+        let plausibleCount = rawWords.filter { raw in
+            let w = String(raw)
+            guard w.count >= 4 else { return false }
+            return w.unicodeScalars.contains { "aeiouyAEIOUY".unicodeScalars.contains($0) }
+        }.count
 
-            let hasVowel = word.unicodeScalars.contains { "aeiouy".unicodeScalars.contains($0) }
-            let allCaps = original.count >= 2 && original == original.uppercased()
-            let mixedCase = original.count >= 3 && original.dropFirst().contains { $0.isUppercase }
-
-            // 明显碎片：两三个字母的全大写、长度短的异常大小写、没有元音的字母串。
-            if allCaps && original.count <= 3 {
-                suspicious += 1
-                continue
-            }
-            if mixedCase && original.count < 6 {
-                suspicious += 1
-                continue
-            }
-            if !hasVowel && original.count >= 3 {
-                suspicious += 1
-                continue
-            }
-            if original.count >= 4, hasVowel {
-                plausible += 1
-                if total == 1 { singleWord = original }
-                continue
-            }
-            suspicious += 1
-            if total == 1 { singleWord = original }
+        let count = letterWords.count
+        if count >= 3 {
+            // 三个词以上的正常文本：有功能词/词典词即可放行；型号、产品名和缩写
+            // 不再一票否决。四个词以上的长行即使全是专有名词也放行，避免整段漏翻。
+            if functionCount >= 1 || knownCount >= 1 || plausibleCount >= 2 { return true }
         }
-
-        guard total > 0 else { return false }
-        // 单个短词/全大写碎片通常是角标、图标或 OCR 噪声；Screenshot/Gemini 这类
-        // 5 个字母以上的正常单词仍允许翻译。
-        if total == 1 {
-            if known == 1 { return true }
-            if let singleWord, singleWord.count >= 5,
-               singleWord != singleWord.uppercased(),
-               plausible == 1, suspicious == 0 { return true }
+        if count == 2 {
+            return functionCount >= 1 || knownCount >= 1 || plausibleCount == 2
+        }
+        if count == 1 {
+            guard let word = words.first else { return false }
+            if Self.commonEnglishWords.contains(word) || Self.knownAcronyms.contains(word) { return true }
+            if word.count >= 5, word != word.uppercased(), plausibleCount == 1 { return true }
             return false
         }
-
-        // 含有明显碎片时，仅当已知/合理词占绝对多数且没有多个碎片才放行。
-        if suspicious > 0, suspicious >= total || known + plausible < total - 1 {
-            return false
-        }
-        // 正常英文句子/界面文本：所有词都是已知词，或绝大多数是合理长度、
-        // 有元音的专有名词/产品名。
-        if known + plausible >= total { return true }
-        // 允许 1 个 OCR 噪声词（如把 It 识别成 lt、把 Ctrl 识别成 CtrI），
-        // 否则正常句子里只要有一个词不在词典就整行不翻。
-        if known + plausible >= total - 1 { return true }
-        if known >= 1, suspicious == 0, total >= 2 { return true }
         return false
     }
 

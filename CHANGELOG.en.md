@@ -5,6 +5,7 @@
 ### Translation & overlay
 
 - Fixed long text (5+ lines) being only partially translated: removed the line-count height rejection, raised the tall-box cap to 900pt and estimate font size from visible line height when Vision returns a multi-line paragraph as one observation.
+- Fixed paragraphs where only the first line was translated: the English filter no longer rejects a whole line because of product names/model numbers such as ProRes, HEIF, C15, FX/DX; it now scores function words, dictionary words and pronounceable words, while filtering low-confidence pseudo-English fragments in English-source mode.
 - Fixed input fields still being translated: the focused-field protection region is expanded by 8pt and OCR filtering now rejects blocks whose rectangle intersects the protected area, not just blocks whose center is inside it. The app's own control window remains hard-protected.
 - Auto-detect no longer drops every CJK line; script detection routes Chinese/Japanese/Korean source through language detection.
 - Online translation failures now keep a 45-second negative cache and a 0.65-second request throttle instead of re-requesting the same failures at 10 Hz.
