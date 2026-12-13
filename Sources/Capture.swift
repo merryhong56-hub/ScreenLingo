@@ -25,36 +25,31 @@ enum CaptureError: LocalizedError {
 }
 
 actor ScreenScanner {
-    private var cachedContent: SCShareableContent?
-    private var cachedAt = Date.distantPast
+    private struct DisplayGeometry: Sendable {
+        let displayID: CGDirectDisplayID
+        let frame: CGRect
+        let visibleFrame: CGRect
+    }
+
     private var filters: [CGDirectDisplayID: SCContentFilter] = [:]
 
     func invalidate() {
-        cachedContent = nil
         filters.removeAll()
-        cachedAt = .distantPast
     }
 
+    /// 每轮都重新枚举窗口，确保刚创建的覆盖层面板也被排除。
+    /// 之前缓存 3 秒会让新面板在下一次截图里被当成原文 OCR，
+    /// 变形译文再被翻译一次，表现为滚动时底部出现中英混杂的碎片。
     private func shareableContent() async throws -> SCShareableContent {
-        if let content = cachedContent, Date().timeIntervalSince(cachedAt) < 3 {
-            return content
-        }
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        cachedContent = content
-        cachedAt = Date()
-        filters.removeAll()
-        return content
+        try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
     }
 
     private func filter(for display: SCDisplay, content: SCShareableContent) -> SCContentFilter {
-        if let existing = filters[display.displayID] { return existing }
         let ownPID = getpid()
         let ownWindows = content.windows.filter { window in
             window.owningApplication?.processID == ownPID
         }
-        let filter = SCContentFilter(display: display, excludingWindows: ownWindows)
-        filters[display.displayID] = filter
-        return filter
+        return SCContentFilter(display: display, excludingWindows: ownWindows)
     }
 
     func captureAll() async throws -> [DisplayShot] {
@@ -66,11 +61,21 @@ actor ScreenScanner {
         let content = try await shareableContent()
         try Task.checkCancellation()
 
+        // NSScreen 属于 AppKit，必须在主线程读取；actor 只接收纯几何数据。
+        let geometries: [DisplayGeometry] = await MainActor.run {
+            var seen = Set<CGDirectDisplayID>()
+            return NSScreen.screens.compactMap { screen in
+                guard let displayID = screen.displayID,
+                      seen.insert(displayID).inserted else { return nil }
+                return DisplayGeometry(displayID: displayID,
+                                       frame: screen.frame,
+                                       visibleFrame: screen.visibleFrame)
+            }
+        }
+
         var shots: [DisplayShot] = []
-        var seenDisplayIDs = Set<CGDirectDisplayID>()
-        for screen in NSScreen.screens {
-            guard let displayID = screen.displayID else { continue }
-            guard seenDisplayIDs.insert(displayID).inserted else { continue }
+        for geometry in geometries {
+            let displayID = geometry.displayID
             guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
                 continue
             }
@@ -92,17 +97,12 @@ actor ScreenScanner {
             try Task.checkCancellation()
             guard image.width > 0, image.height > 0 else { throw CaptureError.emptyImage }
             let (hash, thumbnail) = Self.fingerprint(of: image)
-            STLog.log("display \(displayID) screen=\(screen.frame) display=\(display.width)x\(display.height) image=\(image.width)x\(image.height) hash=\(hash)")
+            STLog.log("display \(displayID) screen=\(geometry.frame) display=\(display.width)x\(display.height) image=\(image.width)x\(image.height) hash=\(hash)")
             if STDump.enabled {
-                let url = URL(fileURLWithPath: "/tmp/st_capture_\(displayID).png")
-                if let dest = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil) {
-                    CGImageDestinationAddImage(dest, image, nil)
-                    CGImageDestinationFinalize(dest)
-                    STLog.log("dumped to \(url.path)")
-                }
+                STDump.dump(image, displayID: displayID)
             }
-            let menuInset = max(0, min(60, screen.frame.maxY - screen.visibleFrame.maxY))
-            shots.append(DisplayShot(displayID: displayID, screenFrame: screen.frame,
+            let menuInset = max(0, min(60, geometry.frame.maxY - geometry.visibleFrame.maxY))
+            shots.append(DisplayShot(displayID: displayID, screenFrame: geometry.frame,
                                      image: image, hash: hash, thumbnail: thumbnail,
                                      menuBarInset: menuInset))
         }

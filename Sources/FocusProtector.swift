@@ -5,8 +5,8 @@ import ApplicationServices
 /// 读取当前前台应用里获得键盘焦点的可编辑控件。
 /// 用途：输入框/文本区里用户正在输入的内容不翻译，也不让译文盖住光标。
 /// 需要“辅助功能”权限；没有权限时返回空数组，应用其他功能不受影响。
-final class FocusProtector {
-    struct Region {
+final class FocusProtector: @unchecked Sendable {
+    struct Region: Sendable {
         let rect: CGRect        // 全局屏幕坐标，左上角原点（Quartz 坐标）
     }
 
@@ -21,47 +21,78 @@ final class FocusProtector {
         return AXIsProcessTrustedWithOptions(options)
     }
 
+    private let queue = DispatchQueue(label: "com.merryhong.screentranslator.focus-ax",
+                                      qos: .userInitiated)
     private var cachedRegions: [Region] = []
     private var cachedAt: TimeInterval = 0
     private var cachedPID: Int32?
+    private var cachedElementHash: CFHashCode?
 
     func clearCache() {
+        // 不阻塞主线程；队列顺序保证先清缓存，再执行后续 AX 查询。
+        queue.async {
+            self.clearCacheLocked()
+        }
+    }
+
+    private func clearCacheLocked() {
         cachedRegions = []
         cachedAt = 0
         cachedPID = nil
+        cachedElementHash = nil
     }
 
-    func focusedEditableRegions() -> [Region] {
-        guard Self.isTrusted else { return [] }
-        let now = ProcessInfo.processInfo.systemUptime
-        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        // 只按时间缓存会在切换应用后的 0.5 秒内返回上一个应用的区域；
-        // PID 变化时立即失效，activeAppChanged 也会主动 clearCache。
-        if now - cachedAt < 0.5, cachedPID == frontPID {
-            return cachedRegions
+    /// AX 查询放在独立串行队列，避免目标应用卡死时拖住主线程和覆盖层。
+    func focusedEditableRegions() async -> [Region] {
+        let frontPID = await MainActor.run {
+            NSWorkspace.shared.frontmostApplication?.processIdentifier
         }
-        cachedAt = now
-        cachedPID = frontPID
-        cachedRegions = []
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume(returning: self.computeFocusedRegions(frontPID: frontPID))
+            }
+        }
+    }
 
-        guard let frontApp = NSWorkspace.shared.frontmostApplication,
-              frontApp.processIdentifier != getpid() else {
+    private func computeFocusedRegions(frontPID: Int32?) -> [Region] {
+        guard Self.isTrusted else {
+            clearCacheLocked()
+            return []
+        }
+        guard let frontPID, frontPID != getpid() else {
+            clearCacheLocked()
             return []
         }
 
+        let now = ProcessInfo.processInfo.systemUptime
         let system = AXUIElementCreateSystemWide()
-        // 目标应用卡死时 AX 调用可能阻塞数秒，进而卡住整个覆盖层；设置短超时。
+        // 目标应用卡死时 AX 调用可能阻塞；设置短超时，并且整个流程不在主线程。
         AXUIElementSetMessagingTimeout(system, 0.08)
         var focusedRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString,
                                             &focusedRef) == .success,
               let focusedRef,
               CFGetTypeID(focusedRef) == AXUIElementGetTypeID() else {
+            // 查询失败时不复用旧区域：可能已经从输入框切走。
+            clearCacheLocked()
             return []
         }
         let element = focusedRef as! AXUIElement
-        AXUIElementSetMessagingTimeout(element, 0.08)
+        let elementHash = CFHash(element)
 
+        // 同一应用内从输入框 A 切到 B 时 PID 不变；缓存键必须包含焦点元素身份，
+        // 否则 0.5 秒内会继续保护 A 的矩形，B 的输入内容反而暴露。
+        if now - cachedAt < 0.5,
+           cachedPID == frontPID,
+           cachedElementHash == elementHash {
+            return cachedRegions
+        }
+        cachedAt = now
+        cachedPID = frontPID
+        cachedElementHash = elementHash
+        cachedRegions = []
+
+        AXUIElementSetMessagingTimeout(element, 0.08)
         guard let role = stringAttribute(element, kAXRoleAttribute) else { return [] }
         let editableRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]
         let isEditableRole = editableRoles.contains(role)

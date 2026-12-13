@@ -19,6 +19,8 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
     private var retryButton: NSButton!
     private var statusMessage = "已停止"
     private var statusColor: NSColor = .secondaryLabelColor
+    private var currentRunning = false
+    private var starting = false
 
     var onToggle: (() -> Void)?
     var onSource: ((AppLanguage) -> Void)?
@@ -52,7 +54,13 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
 
     func refreshSettings() {
         guard window?.isVisible == true else { return }
-        refresh(running: startButton?.title.hasPrefix("停止") == true)
+        refresh(running: currentRunning)
+    }
+
+    /// 启动权限检查/语言包检查期间，把开始按钮变成“取消启动”。
+    func setStarting(_ value: Bool, running: Bool) {
+        starting = value
+        refresh(running: running)
     }
 
     func showStatus(_ text: String, color: NSColor) {
@@ -65,21 +73,24 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
 
     func refresh(running: Bool) {
         guard startButton != nil else { return }
-        startButton.title = running ? "停止屏幕翻译" : "开始屏幕翻译"
-        if !running {
+        currentRunning = running
+        startButton.title = starting ? "取消启动" : (running ? "停止屏幕翻译" : "开始屏幕翻译")
+        if !running && !starting {
             // 不要无条件覆盖失败原因：缺语言包/权限失败时用户从 Dock 打开控制窗，
             // 仍应看到橙色原因；只有正常“正在翻译”状态停掉时才显示已停止。
             if statusMessage == "正在实时翻译屏幕" || statusMessage == "正在启动屏幕翻译…" || statusMessage.isEmpty {
                 statusMessage = "已停止"
                 statusColor = .secondaryLabelColor
             }
-        } else if statusMessage == "已停止" || statusMessage.isEmpty {
-            statusMessage = "正在实时翻译屏幕"
-            statusColor = .systemGreen
+        } else if running && !starting {
+            if statusMessage == "已停止" || statusMessage.isEmpty {
+                statusMessage = "正在实时翻译屏幕"
+                statusColor = .systemGreen
+            }
         }
         statusLabel.stringValue = statusMessage
         statusLabel.textColor = statusColor
-        retryButton?.isHidden = !running
+        retryButton?.isHidden = !running || starting
         sourcePopup?.selectItem(withTitle: settings.source.name)
         targetPopup?.selectItem(withTitle: settings.target.name)
         enginePopup?.selectItem(withTitle: settings.engine.name)
@@ -103,7 +114,6 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
         let trusted = FocusProtector.isTrusted
         keyboardLabel?.stringValue = trusted ? "键盘输入保护：已启用" : "键盘输入保护：需要辅助功能权限"
         keyboardLabel?.textColor = trusted ? .systemGreen : .systemOrange
-        retryButton?.isHidden = !running
     }
 
     private func build() {

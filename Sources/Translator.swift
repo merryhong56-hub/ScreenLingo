@@ -36,6 +36,8 @@ actor TranslationService {
     private var nextOnlineSlotAt: Double = 0
     /// 同一时间只允许一个 MyMemory HTTP 请求在途。
     private var onlineRequestInFlight = false
+    /// 服务端 429 返回的全局冷却截止时间；这比逐条 45 秒负缓存更准确。
+    private var onlineCooldownUntil: Double = 0
 
     // MARK: - 语言包状态
 
@@ -46,7 +48,10 @@ actor TranslationService {
         onlineFailureUntil.removeAll()
         localSessions.removeAll()
         nextOnlineSlotAt = 0
-        onlineRequestInFlight = false
+        // 不能在这里强行把 onlineRequestInFlight 置为 false：重置发生时旧请求
+        // 可能仍在途，提前放行会让两个 MyMemory 请求重叠。只清时间槽，
+        // 在途请求结束后由它自己的 defer 释放串行门。
+        onlineCooldownUntil = 0
         cache.removeAll()
     }
 
@@ -88,6 +93,10 @@ actor TranslationService {
                 throw TranslationFailure.onlineCoolingDown(retryAfter: seconds)
             }
             return result
+        }
+        if mode == .online, onlineCooldownUntil > now {
+            let seconds = max(1, Int(ceil(onlineCooldownUntil - now)))
+            throw TranslationFailure.onlineCoolingDown(retryAfter: seconds)
         }
 
         switch mode {
@@ -135,20 +144,21 @@ actor TranslationService {
 
     private func localTranslate(_ texts: [String], from: String, to: String) async throws -> [String: String] {
         let pairKey = "\(from)|\(to)"
-        if failedPairs.contains(pairKey) { throw TranslationFailure.notInstalled(from: from, to: to) }
 
+        // 每次都查一次 LanguageAvailability：用户可能在运行中刚装好语言包，
+        // 不能因为 failedPairs 曾标记过缺失就永久拒绝。只有状态确实仍是
+        // .supported（未安装）时才保留失败标记。
         let availability = LanguageAvailability()
         let status = await availability.status(from: Locale.Language(identifier: from),
                                                to: Locale.Language(identifier: to))
         switch status {
         case .installed:
-            break
+            failedPairs.remove(pairKey)
         case .supported:
-            // 已经查过一次缺失就记住，避免每轮都调用 LanguageAvailability；
-            // 用户安装语言包后走 resetFailures。
             failedPairs.insert(pairKey)
             throw TranslationFailure.notInstalled(from: from, to: to)
         default:
+            failedPairs.remove(pairKey)
             throw TranslationFailure.unsupportedPair(from: from, to: to)
         }
 
@@ -210,8 +220,16 @@ actor TranslationService {
             try Task.checkCancellation()
             try await acquireOnlineSlot()
             defer { onlineRequestInFlight = false }
-            let translated = try await Self.myMemoryOne(text: text, source: source, target: target)
-            if let translated { result[text] = translated }
+            switch try await Self.myMemoryOne(text: text, source: source, target: target) {
+            case .success(let translated):
+                result[text] = translated
+            case .failure:
+                break
+            case .rateLimited(let seconds):
+                let retry = max(1, seconds)
+                onlineCooldownUntil = Date().timeIntervalSince1970 + Double(retry)
+                throw TranslationFailure.onlineCoolingDown(retryAfter: retry)
+            }
         }
         return result
     }
@@ -240,14 +258,20 @@ actor TranslationService {
         }
     }
 
-    private static func myMemoryOne(text: String, source: String, target: String) async throws -> String? {
-        guard text.utf8.count <= 460 else { return nil }
+    private enum MyMemoryLookup {
+        case success(String)
+        case failure
+        case rateLimited(Int)
+    }
+
+    private static func myMemoryOne(text: String, source: String, target: String) async throws -> MyMemoryLookup {
+        guard text.utf8.count <= 460 else { return .failure }
         var components = URLComponents(string: "https://api.mymemory.translated.net/get")
         components?.queryItems = [
             URLQueryItem(name: "q", value: text),
             URLQueryItem(name: "langpair", value: "\(source)|\(target)")
         ]
-        guard let url = components?.url else { return nil }
+        guard let url = components?.url else { return .failure }
 
         var request = URLRequest(url: url)
         request.timeoutInterval = 8
@@ -255,20 +279,48 @@ actor TranslationService {
 
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+            guard let http = response as? HTTPURLResponse else { return .failure }
+            if http.statusCode == 429 {
+                return .rateLimited(retryAfterSeconds(from: http))
+            }
+            guard http.statusCode == 200 else { return .failure }
             try Task.checkCancellation()
             let decoded = try JSONDecoder().decode(MyMemoryResponse.self, from: data)
             var text = decoded.responseData.translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if text.isEmpty { return nil }
-            if text.uppercased().contains("MYMEMORY WARNING") { return nil }
+            if text.isEmpty { return .failure }
+            if text.uppercased().contains("MYMEMORY WARNING") { return .failure }
             text = Self.unescapeHTML(text)
-            return text
+            return .success(text)
         } catch is CancellationError {
             // 取消不是“翻译失败”，不能被吞成 nil 后写入 45 秒负缓存。
             throw CancellationError()
         } catch {
-            return nil
+            return .failure
         }
+    }
+
+    /// 解析 429 的 Retry-After：支持秒数，也支持 HTTP-date。
+    private static func retryAfterSeconds(from response: HTTPURLResponse) -> Int {
+        guard let raw = response.value(forHTTPHeaderField: "Retry-After")?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return 45
+        }
+        if let seconds = Int(raw) { return max(1, seconds) }
+        let formats = [
+            "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "EEEE, dd-MMM-yy HH:mm:ss zzz",
+            "EEE MMM d HH:mm:ss yyyy"
+        ]
+        for format in formats {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = format
+            if let date = formatter.date(from: raw) {
+                return max(1, Int(ceil(date.timeIntervalSinceNow)))
+            }
+        }
+        return 45
     }
 
     private static func unescapeHTML(_ text: String) -> String {

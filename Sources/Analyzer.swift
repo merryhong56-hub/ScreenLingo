@@ -53,6 +53,12 @@ final class TextAnalyzer {
         AppLanguage.allCases.filter { $0 != .auto }.map(\.visionCode)
     }
 
+    /// 上下边缘 2pt 内的文字框视为“半行”。2pt 足以放过正常行距，又能挡住
+    /// 屏幕底边只露出半截的段落首行。顶部菜单栏另有 menuBarInset 处理。
+    private static func touchesScreenEdge(_ rect: CGRect, screenHeight: CGFloat) -> Bool {
+        rect.minY <= 2 || rect.maxY >= screenHeight - 2
+    }
+
     func analyze(shot: DisplayShot, source: AppLanguage, target: AppLanguage,
                  windowRegions: [WindowRegion] = [],
                  protectedRects: [CGRect] = []) -> [RecognizedLine] {
@@ -112,6 +118,10 @@ final class TextAnalyzer {
                                    height: pixelRect.height / scale)
             guard pointRect.height >= 6.5, pointRect.height <= 900, pointRect.width >= 4 else { return nil }
             if shot.menuBarInset > 0, pointRect.minY < shot.menuBarInset - 1 { return nil }
+            // 贴住屏幕上下边缘的半行不参与 OCR：这类行只有半个字高，Vision 会
+            // 把残字拼成 “Screen ingo keens” 一类伪英文，翻译后再被持久缓存，
+            // 滚动到底部时会看到中英混杂的碎片。等整行进入屏幕后再翻译。
+            if Self.touchesScreenEdge(pointRect, screenHeight: screenSize.height) { return nil }
             let clamped = pointRect.intersection(CGRect(origin: .zero, size: screenSize))
             guard !clamped.isNull, clamped.width > 3, clamped.height > 3 else { return nil }
             return clamped
@@ -160,6 +170,8 @@ final class TextAnalyzer {
             guard pointRect.width >= 4 else { continue }
             // 跳过菜单栏区域，避免覆盖系统菜单文字
             if shot.menuBarInset > 0, pointRect.minY < shot.menuBarInset - 1 { continue }
+            // 贴边半行同样不翻译，避免把残字送进翻译与缓存。
+            if Self.touchesScreenEdge(pointRect, screenHeight: screenSize.height) { continue }
             // 超出屏幕范围的框直接裁掉
             let clamped = pointRect.intersection(CGRect(origin: .zero, size: screenSize))
             guard !clamped.isNull, clamped.width > 3, clamped.height > 3 else { continue }

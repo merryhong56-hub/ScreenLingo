@@ -166,9 +166,12 @@ final class Settings {
         static let appFilterMode = "appFilterMode"
         static let keyboardProtectionPrompted = "keyboardProtectionPrompted"
         static let filterDefaultsVersion = "filterDefaultsVersion"
+        static let filterDefaultsInitialized = "filterDefaultsInitialized"
     }
 
-    private init() {}
+    private init() {
+        migrateFilterDefaultsIfNeeded()
+    }
 
     var source: AppLanguage {
         get {
@@ -204,9 +207,8 @@ final class Settings {
 
     var interval: Double {
         get {
-            // 默认使用 0.1 秒，与界面下拉框的首项一致。旧版默认 0.6 秒但控制窗
-            // 因 selectItem(at: 0) 显示成 0.1 秒，用户以为已经是最高刷新率，
-            // 实际却慢 6 倍。这里把实际值与界面显示统一到 0.1 秒。
+            // 0.1 秒是明确的产品取舍：优先响应速度，允许用户在高 CPU 场景
+            // 通过控制窗调高间隔；这里不再声称是修正旧的 UI 显示问题。
             guard defaults.object(forKey: Key.interval) != nil else { return 0.1 }
             return min(3.0, max(0.1, defaults.double(forKey: Key.interval)))
         }
@@ -264,23 +266,47 @@ final class Settings {
                     ?? defaults.stringArray(forKey: Key.excludedApps) {
                 return legacy
             }
-            // 默认黑名单只应作用于真正的新安装。升级用户如果从未保存过列表，
-            // 不能因为缺少 excludedBundleIDs 就突然被排除 Xcode/Terminal/1Password。
-            if appFilterMode == .exclude, defaults.integer(forKey: Key.filterDefaultsVersion) == 0 {
-                let hasExistingSettings = defaults.object(forKey: Key.source) != nil ||
-                    defaults.object(forKey: Key.target) != nil ||
-                    defaults.object(forKey: Key.engine) != nil ||
-                    defaults.object(forKey: Key.interval) != nil ||
-                    defaults.object(forKey: Key.onlineConsent) != nil
-                defaults.set(1, forKey: Key.filterDefaultsVersion)
-                return hasExistingSettings ? [] : Self.defaultExcludedBundleIDs
-            }
             return []
         }
         set {
             let key = appFilterMode == .exclude ? Key.excludedBundleIDs : Key.includedBundleIDs
             defaults.set(newValue, forKey: key)
         }
+    }
+
+    /// 默认黑名单的迁移只在 Settings 初始化时做一次，getter 不再产生副作用。
+    /// 这样控制窗反复读取 selectedBundleIDs 时，默认列表不会第一次读完就消失。
+    private func migrateFilterDefaultsIfNeeded() {
+        let explicitExcluded = defaults.object(forKey: Key.excludedBundleIDs) != nil
+        let legacy = defaults.stringArray(forKey: Key.selectedApps)
+            ?? defaults.stringArray(forKey: Key.excludedApps)
+
+        // 旧版单一列表先落到新的黑名单键，后续读取才是稳定的。
+        if !explicitExcluded, let legacy {
+            defaults.set(legacy, forKey: Key.excludedBundleIDs)
+        }
+
+        guard !defaults.bool(forKey: Key.filterDefaultsInitialized) else { return }
+
+        // 判断是不是真正的“新安装”。只要用户改过任何一项可见设置，或保存过
+        // 软件列表，就不能突然注入 Xcode/Terminal/1Password 默认黑名单。
+        let hasExistingSettings = defaults.object(forKey: Key.source) != nil ||
+            defaults.object(forKey: Key.target) != nil ||
+            defaults.object(forKey: Key.engine) != nil ||
+            defaults.object(forKey: Key.interval) != nil ||
+            defaults.object(forKey: Key.onlineConsent) != nil ||
+            defaults.object(forKey: Key.cover) != nil ||
+            defaults.object(forKey: Key.appFilterMode) != nil ||
+            defaults.object(forKey: Key.keyboardProtectionPrompted) != nil ||
+            defaults.object(forKey: Key.includedBundleIDs) != nil ||
+            defaults.object(forKey: Key.excludedBundleIDs) != nil ||
+            legacy != nil
+
+        if defaults.object(forKey: Key.excludedBundleIDs) == nil, !hasExistingSettings {
+            defaults.set(Self.defaultExcludedBundleIDs, forKey: Key.excludedBundleIDs)
+        }
+        defaults.set(1, forKey: Key.filterDefaultsVersion)
+        defaults.set(true, forKey: Key.filterDefaultsInitialized)
     }
 
     /// 判断某个应用是否应该翻译。未知应用按桌面/Finder 处理；

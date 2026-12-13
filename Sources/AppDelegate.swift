@@ -25,6 +25,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var timer: Timer?
     private var scanTask: Task<Void, Never>?
     private var analysisTask: Task<[(DisplayShot, AnalyzerOutput)], Never>?
+    private var startTask: Task<Void, Never>?
+    private var startGeneration = 0
     private var sessionInactive = false
     private var screenLocked = false
     private var autoLanguagePromptShown = false
@@ -35,11 +37,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var screenStates: [CGDirectDisplayID: ScreenState] = [:]
     private var permissionAlertShown = false
     private var translationCache: [String: String] = [:]
+    private let translationMemory = TranslationMemoryStore()
     private var captureFailures = 0
     private var captureBackoffUntil: TimeInterval = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         STLog.log("app launched, args=\(CommandLine.arguments)")
+        translationCache = translationMemory.entries
         setupStatusItem()
         setupMainMenu()
         control.onToggle = { [weak self] in self?.toggleScanning() }
@@ -81,7 +85,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             name: Notification.Name("com.merryhong.screentranslator.activate"), object: nil)
         refreshScreenLocked()
         if CommandLine.arguments.contains("--autostart") {
-            Task { await beginScanning() }
+            requestStartScanning()
         } else {
             control.show(running: running)
         }
@@ -344,25 +348,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if running {
             stopScanning(clearOverlay: true)
             updateStatusIcon()
+        } else if starting {
+            cancelStartup()
         } else {
-            Task { await beginScanning() }
+            requestStartScanning()
         }
     }
 
     @objc private func selectSource(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String, let language = AppLanguage(rawValue: raw) else { return }
-        guard language != settings.source else { return }
-        settings.source = language
-        restartIfRunning()
-        control.refreshSettings()
+        applySource(language)
     }
 
     @objc private func selectTarget(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String, let language = AppLanguage(rawValue: raw), language != .auto else { return }
-        guard language != settings.target else { return }
-        settings.target = language
-        restartIfRunning()
-        control.refreshSettings()
+        guard let raw = sender.representedObject as? String,
+              let language = AppLanguage(rawValue: raw), language != .auto else { return }
+        applyTarget(language)
     }
 
     @objc private func selectEngine(_ sender: NSMenuItem) {
@@ -392,13 +393,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func retryTranslation() {
-        translationCache.removeAll()
+        clearTranslationCache()
         Task { @MainActor in
             await translator.resetFailures()
             if self.running {
                 self.restartIfRunning()
-            } else {
-                await self.beginScanning()
+            } else if !self.starting {
+                self.requestStartScanning()
             }
         }
     }
@@ -419,6 +420,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard let self else { return }
                 await self.translator.resetFailures()
                 self.translationCache.removeAll()
+                // 语言包状态已变化，自动检测的缺包提示与候选集合必须重新计算。
+                self.autoLanguagePromptShown = false
+                self.pendingMissingLanguageCodes = []
                 // 语言包 ready 后旧失败状态/缓存已清，但静止画面不会产生 changed；
                 // 运行中重启扫描，确保缺失语言包的行立即重新出现。
                 if self.running {
@@ -603,10 +607,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - 启动与权限
 
-    private func beginScanning() async {
+    /// 启动是一个独立、可取消的任务。权限等待/语言包检查期间用户可以点“取消启动”，
+    /// 不会出现 5 秒后原来的启动流程又自己开始的情况。
+    private func requestStartScanning() {
         guard !running, !starting else { return }
+        startGeneration += 1
+        let startGen = startGeneration
         starting = true
-        defer { starting = false }
+        control.setStarting(true, running: false)
+        control.showStatus("正在启动屏幕翻译…", color: .systemOrange)
+        startTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.beginScanning(generation: startGen)
+        }
+    }
+
+    private func beginScanning(generation startGen: Int) async {
+        guard !running, startGeneration == startGen, !Task.isCancelled else { return }
+        defer {
+            // 只有仍属于这次启动时才清状态；stopScanning/再次启动会把 generation 递增。
+            if startGeneration == startGen {
+                starting = false
+                startTask = nil
+                control.setStarting(false, running: running)
+            }
+        }
         STLog.log("beginScanning, source=\(settings.source.code) target=\(settings.target.code) engine=\(settings.engine.rawValue)")
         if settings.source != .auto, settings.source.code == settings.target.code {
             control.showStatus("源语言和目标语言相同，无法翻译", color: .systemOrange)
@@ -626,9 +651,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             control.showStatus("正在等待屏幕录制授权…请在系统设置中允许（5 秒）", color: .systemOrange)
             _ = CGRequestScreenCaptureAccess()
             var granted = false
-            // 不再静默轮询 20 秒：最多等 5 秒，然后明确提示用户去授权。
+            // 每轮都检查取消：用户点“取消启动”后不能继续轮询，更不能在 5 秒后自动开始。
             for _ in 0..<10 {
-                try? await Task.sleep(nanoseconds: 500_000_000)
+                do {
+                    try await Task.sleep(nanoseconds: 500_000_000)
+                } catch {
+                    return
+                }
+                guard startGeneration == startGen, !Task.isCancelled else { return }
                 if CGPreflightScreenCaptureAccess() {
                     granted = true
                     break
@@ -642,26 +672,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             STLog.log("permission granted while waiting")
         }
+        guard startGeneration == startGen, !Task.isCancelled else { return }
 
         if settings.engine == .local, settings.source != .auto {
             let installed = await translator.installedStatus(from: settings.source.code, to: settings.target.code)
+            guard startGeneration == startGen, !Task.isCancelled else { return }
             if !installed {
                 control.showStatus("缺少离线语言包", color: .systemOrange)
-                presentLanguageAlert()
-                return
+                // 返回 true 表示用户选择“使用在线翻译”，当前启动流程继续；
+                // 返回 false 表示准备语言包/取消，本次启动结束，不再递归启动。
+                if !presentLanguageAlert() {
+                    return
+                }
             }
         }
         if settings.engine == .local, settings.source == .auto {
-            await checkAutoLanguagePacks()
+            let shouldContinue = await checkAutoLanguagePacks(generation: startGen)
+            guard startGeneration == startGen, !Task.isCancelled else { return }
+            if !shouldContinue { return }
         }
 
+        guard startGeneration == startGen, !Task.isCancelled else { return }
         startScanning()
     }
 
     /// 自动检测会按画面识别出 en/ja/ko/fr 等语言，但系统语言包是逐对安装的。
     /// 启动时检查一遍候选语言，缺失时明确提示，而不是等到运行时变成“部分失败”。
-    private func checkAutoLanguagePacks() async {
-        guard !autoLanguagePromptShown else { return }
+    private func checkAutoLanguagePacks(generation startGen: Int) async -> Bool {
+        guard startGeneration == startGen, !Task.isCancelled else { return false }
+        guard !autoLanguagePromptShown else { return true }
         autoLanguagePromptShown = true
         // 候选从 AppLanguage 派生，补齐 zh/ar/th/vi；排除目标语言本身，避免 en→en 这类无效语言对。
         let candidates = AppLanguage.allCases
@@ -670,10 +709,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var missing: [String] = []
         for code in candidates {
             let installed = await translator.installedStatus(from: code, to: settings.target.code)
+            guard startGeneration == startGen, !Task.isCancelled else { return false }
             if !installed { missing.append(code) }
         }
         pendingMissingLanguageCodes = missing
-        guard !missing.isEmpty else { return }
+        guard !missing.isEmpty else { return true }
         control.showStatus("自动检测缺少语言包：\(missing.joined(separator: "/"))", color: .systemOrange)
         let alert = NSAlert()
         alert.messageText = "自动检测需要多套离线语言包"
@@ -684,13 +724,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
            let first = missing.first,
            let language = AppLanguage.normalized(first) {
             showLanguageWindow(source: language)
+            return false
         }
+        return true
     }
 
     private func startScanning() {
         STLog.log("startScanning, interval=\(settings.interval)")
         generation += 1
         running = true
+        starting = false
+        startTask = nil
         sessionInactive = false
         refreshScreenLocked()
         scanTask?.cancel()
@@ -698,7 +742,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         busy = false
         updateRemovalDelay()
         screenStates.removeAll()
-        control.refresh(running: true)
+        control.setStarting(false, running: true)
         if isPaused {
             control.showStatus("屏幕已锁定/会话未激活，翻译暂停", color: .systemOrange)
             updateStatusIcon()
@@ -718,10 +762,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func stopScanning(clearOverlay: Bool) {
         STLog.log("stopScanning gen=\(generation)")
+        // 先取消可能仍在权限等待/语言包检查中的启动任务，避免 stop 之后它又 startScanning。
+        startGeneration += 1
+        startTask?.cancel()
+        startTask = nil
+        starting = false
+        control.setStarting(false, running: false)
         generation += 1
         running = false
         sessionInactive = false
-        screenLocked = false
+        // 保留已知锁屏状态：stop 时不一定能立即查到；下一次 startScanning 会重新刷新。
         scanTask?.cancel()
         scanTask = nil
         analysisTask?.cancel()
@@ -737,11 +787,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateStatusIcon()
     }
 
+    private func cancelStartup() {
+        guard starting else { return }
+        STLog.log("cancelStartup")
+        startGeneration += 1
+        startTask?.cancel()
+        startTask = nil
+        starting = false
+        control.setStarting(false, running: false)
+        control.showStatus("已停止", color: .secondaryLabelColor)
+        updateStatusIcon()
+    }
+
     private func restartIfRunning() {
-        translationCache.removeAll()
         guard running else { return }
         stopScanning(clearOverlay: true)
-        Task { await beginScanning() }
+        requestStartScanning()
     }
 
     private func invalidateScanner() {
@@ -879,9 +940,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard blockedOwners.contains(owner) else { continue }
             let layer = w[kCGWindowLayer as String] as? Int ?? 0
             guard layer <= 8 else { continue }
-            if let b = w[kCGWindowBounds as String] as? [String: CGFloat],
-               b["Width"] ?? 0 > 60, b["Height"] ?? 0 > 20 {
-                STLog.log("blocking system UI owner=\(owner) layer=\(layer)")
+            let alpha = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
+            guard alpha > 0.05 else { continue }
+            // 不要用 [String: CGFloat] 桥接；CGWindow 字典里的数字是 NSNumber，
+            // 桥接失败会让系统密码框保护形同虚设。
+            if let b = w[kCGWindowBounds as String] as? [String: Any],
+               let width = (b["Width"] as? NSNumber)?.doubleValue,
+               let height = (b["Height"] as? NSNumber)?.doubleValue,
+               width > 60, height > 20 {
+                STLog.log("blocking system UI owner=\(owner) layer=\(layer) alpha=\(alpha)")
                 return true
             }
         }
@@ -987,6 +1054,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let statesSnapshot = screenStates
 
             let shots: [DisplayShot]
+            var recoveredFromCaptureFailure = false
             do {
                 shots = try await scanner.captureAll()
                 // 取消标记只设置标志位；截屏返回后必须自己检查，否则旧任务仍会 OCR、
@@ -994,6 +1062,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard !Task.isCancelled,
                       self.generation == currentGeneration,
                       !self.isPaused else { return }
+                recoveredFromCaptureFailure = self.captureFailures > 0
                 self.captureFailures = 0
                 self.captureBackoffUntil = 0
             } catch {
@@ -1006,6 +1075,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     let delay = min(8.0, 0.4 * pow(2, Double(min(self.captureFailures - 1, 5))))
                     self.captureBackoffUntil = ProcessInfo.processInfo.systemUptime + delay
                     self.overlay.clear()
+                    // 只清覆盖层不够：画面 hash 还留在 screenStates 里，恢复后
+                    // 同一画面会被判成“未变化”，静态页面的译文永远不会回来。
+                    self.screenStates.removeAll()
+                    self.lastFrontWindowID = nil
                     if self.captureFailures == 1 {
                         self.control.showStatus("读取屏幕失败，正在重试：\(error.localizedDescription)", color: .systemOrange)
                     }
@@ -1026,7 +1099,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
 
             guard !Task.isCancelled, self.generation == currentGeneration, !self.isPaused else { return }
-            let focusRegions = focusProtector.focusedEditableRegions()
+            let focusRegions = await focusProtector.focusedEditableRegions()
             let protectedByDisplay = Dictionary(shots.map { shot in
                 var rects = focusRegions.compactMap { localRects(fromQuartz: $0.rect, for: shot) }
                 rects.append(contentsOf: ownWindowRects(for: shot))
@@ -1049,7 +1122,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return Self.thumbnailDiffers(old: state.thumbnail, new: shot.thumbnail)
             }
             STLog.log("scan: shots=\(shots.count) changed=\(changed.count)")
-            if changed.isEmpty { return }
+            if changed.isEmpty {
+                if recoveredFromCaptureFailure {
+                    self.control.showStatus("正在实时翻译屏幕", color: .systemGreen)
+                }
+                return
+            }
 
             let sceneFastByDisplay = Dictionary(shots.map { shot in
                 let fast = statesSnapshot[shot.displayID].map {
@@ -1106,14 +1184,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
             STLog.log("lines per shot: \(analyzed.map { $0.1.lines.count }) groups=\(textGroups.mapValues { $0.count })")
             var partialFailures: [String] = []
+            var firstTranslationError: String?
 
             @MainActor func store(_ result: [String: String], sourceCode: String) {
                 for (key, value) in result {
                     translations["\(sourceCode)|\(key)"] = value
-                    if translationCache.count > 3000 { translationCache.removeAll(keepingCapacity: true) }
                     let stable = key.trimmingCharacters(in: .whitespacesAndNewlines)
-                    translationCache["\(engine.rawValue)|\(target.code)|\(sourceCode)|\(stable)"] = value
+                    let memoryKey = "\(engine.rawValue)|\(target.code)|\(sourceCode)|\(stable)"
+                    translationCache[memoryKey] = value
+                    translationMemory.set(value, forKey: memoryKey)
                 }
+                translationMemory.flushAsync()
             }
 
             for (sourceCode, texts) in textGroups {
@@ -1126,8 +1207,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 } catch {
                     // 一个语言组失败不应该让整个实时会话停掉。先尝试逐条降级，
                     // 成功的行仍然显示；失败的行保留原文，并在控制窗提示“部分失败”。
+                    // 注意：组错误本身不能无条件记成部分失败，否则逐条重试全部成功
+                    // 仍会显示橙色误报；等最终 missingCount 出来再决定。
                     STLog.log("translation group failed \(sourceCode): \(error.localizedDescription)")
-                    partialFailures.append("\(sourceCode): \(error.localizedDescription)")
+                    if firstTranslationError == nil {
+                        firstTranslationError = "\(sourceCode): \(error.localizedDescription)"
+                    }
                     for text in texts {
                         guard !Task.isCancelled, self.generation == currentGeneration, !self.isPaused else { return }
                         do {
@@ -1147,7 +1232,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 partial + group.value.filter { translations["\(group.key)|\($0)"] == nil }.count
             }
             if missingCount > 0 {
-                partialFailures.append("缺少 \(missingCount)/\(expectedCount) 条译文")
+                let detail = firstTranslationError ?? "语言包未安装或在线服务不可用"
+                partialFailures.append("缺少 \(missingCount)/\(expectedCount) 条译文（\(detail)）")
             }
             STLog.log("translated entries=\(translations.count) expected=\(expectedCount) missing=\(missingCount) failures=\(partialFailures.count)")
             let changedThumbnails: [CGDirectDisplayID: [UInt8]] = Dictionary(changed.map { ($0.displayID, $0.thumbnail) },
@@ -1355,7 +1441,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             box.state == .on ? apps[safe: box.tag]?.0 : nil
         }
         invalidateScanner()
-        translationCache.removeAll()
+        clearTranslationCache()
         if running { restartIfRunning() }
         control.refreshSettings()
     }
@@ -1364,7 +1450,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard mode != settings.appFilterMode else { return }
         settings.appFilterMode = mode
         invalidateScanner()
-        translationCache.removeAll()
+        clearTranslationCache()
         if running { restartIfRunning() }
         control.refreshSettings()
     }
@@ -1384,7 +1470,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func presentLanguageAlert() {
+    /// 返回 true 表示用户选择切换到在线翻译，调用方可以继续启动；
+    /// 返回 false 表示准备语言包或取消，调用方不能再递归启动。
+    private func presentLanguageAlert() -> Bool {
         let alert = NSAlert()
         alert.messageText = "\(settings.source.name) → \(settings.target.name) 的离线语言包尚未安装"
         alert.informativeText = "可以先下载 Apple 离线语言包，或改用在线翻译立即使用。\n\n下载路径：系统设置 › 通用 › 语言与地区 › 翻译语言。"
@@ -1393,14 +1481,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.addButton(withTitle: "取消")
         switch alert.runModal() {
         case .alertFirstButtonReturn:
-            languageWindow.show(source: settings.source, target: settings.target)
+            showLanguageWindow(source: preferredLanguagePackSource())
+            return false
         case .alertSecondButtonReturn:
-            if confirmOnlineConsent() {
-                settings.engine = .online
-                Task { await beginScanning() }
-            }
+            guard confirmOnlineConsent() else { return false }
+            settings.engine = .online
+            control.refreshSettings()
+            return true
         default:
-            break
+            return false
         }
     }
 
@@ -1411,8 +1500,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.addButton(withTitle: "准备语言包…")
         alert.addButton(withTitle: "好")
         if alert.runModal() == .alertFirstButtonReturn {
-            languageWindow.show(source: settings.source, target: settings.target)
+            showLanguageWindow(source: preferredLanguagePackSource())
         }
+    }
+
+    private func clearTranslationCache() {
+        translationCache.removeAll(keepingCapacity: true)
+        translationMemory.clear()
+        translationMemory.flushAsync()
     }
 
     private func presentCaptureError(_ error: Error) {
