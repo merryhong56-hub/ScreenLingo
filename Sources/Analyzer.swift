@@ -48,11 +48,10 @@ final class TextAnalyzer {
         "ssd", "hdmi", "ctrl", "cmd", "cpu", "gpu", "ram", "pdf", "api"
     ]
 
-    /// 自动检测时 Vision 尝试的语种
-    private let autoVisionLanguages = [
-        "en-US", "zh-Hans", "zh-Hant", "ja-JP", "ko-KR",
-        "fr-FR", "de-DE", "es-ES", "ru-RU", "pt-BR", "it-IT"
-    ]
+    /// 自动检测时 Vision 尝试的语种：从 AppLanguage 派生，避免新增语言后这里忘记同步。
+    private var autoVisionLanguages: [String] {
+        AppLanguage.allCases.filter { $0 != .auto }.map(\.visionCode)
+    }
 
     func analyze(shot: DisplayShot, source: AppLanguage, target: AppLanguage,
                  windowRegions: [WindowRegion] = [],
@@ -86,6 +85,9 @@ final class TextAnalyzer {
         } catch {
             return AnalyzerOutput(lines: [], allTextRects: [])
         }
+        // Vision perform 本身不可中断；至少让旧 detached 任务在 OCR 结束后立即退出，
+        // 不再继续颜色采样/过滤/翻译。文档里不要承诺“取消会中断 Vision”。
+        if Task.isCancelled { return AnalyzerOutput(lines: [], allTextRects: []) }
         guard let observations = request.results else {
             return AnalyzerOutput(lines: [], allTextRects: [])
         }
@@ -97,7 +99,7 @@ final class TextAnalyzer {
 
         // 先收集所有可见文字行矩形，不在这里做内容过滤；这些矩形会作为覆盖层的
         // “邻行障碍”，包括不会翻译的中文、公式和路径行。
-        let allTextRects: [CGRect] = observations.compactMap { observation in
+        let rawTextRects: [CGRect] = observations.compactMap { observation in
             let box = observation.boundingBox
             let pixelRect = CGRect(x: box.minX * imageWidth,
                                    y: (1 - box.maxY) * imageHeight,
@@ -114,8 +116,12 @@ final class TextAnalyzer {
             guard !clamped.isNull, clamped.width > 3, clamped.height > 3 else { return nil }
             return clamped
         }
+        // 同一行常被 Vision 同时返回整行和短语；近乎相同的框去重，减少覆盖层边界噪声。
+        // 段落框与内部单行框并不相同，保留下来，由 Overlay.verticalBounds 的包含判断处理。
+        let allTextRects = Self.dedupeTextRects(rawTextRects)
 
         for observation in observations {
+            if Task.isCancelled { return AnalyzerOutput(lines: [], allTextRects: []) }
             guard let candidate = observation.topCandidates(1).first else { continue }
             // 英文源下低置信度行多是中文界面/已翻译覆盖层被 OCR 拆出的伪英文碎片；
             // 真正清晰的英文行通常置信度接近 1.0。自动检测仍保留 0.2 的宽容门槛。
@@ -181,6 +187,7 @@ final class TextAnalyzer {
             }
             guard let sourceCode = detected else { continue }
 
+            if Task.isCancelled { return AnalyzerOutput(lines: [], allTextRects: []) }
             if colorPixels == nil {
                 colorPixels = PixelBuffer(image: shot.image)
             }
@@ -203,8 +210,20 @@ final class TextAnalyzer {
 
         // 去掉几乎重叠的重复识别：Vision 常把同一行同时识别成整行和短语，
         // 两个框都画出来会叠两层译文。保留文字更长、置信度更高的一个。
+        if Task.isCancelled { return AnalyzerOutput(lines: [], allTextRects: []) }
         var deduped: [RecognizedLine] = []
         for line in lines.sorted(by: { $0.rect.minY < $1.rect.minY }) {
+            // Vision 常同时返回“整段多行 observation”和“段落内单行 observation”。
+            // 如果只按 IoU 去重，段落内的小行 IoU 很低会全部保留，覆盖层就会同时
+            // 画整段译文和单行译文，互相压住。这里优先保留包含关系中的大框。
+            if deduped.contains(where: {
+                $0.rect.contains(line.rect) && $0.text.count >= line.text.count
+            }) { continue }
+            if let contained = deduped.firstIndex(where: {
+                line.rect.contains($0.rect) && line.text.count >= $0.text.count
+            }) {
+                deduped.remove(at: contained)
+            }
             if let index = deduped.firstIndex(where: { Self.iou($0.rect, line.rect) > 0.60 }) {
                 let old = deduped[index]
                 let oldScore = Double(old.text.count) + Double(old.confidence) * 20
@@ -216,6 +235,26 @@ final class TextAnalyzer {
         }
         return AnalyzerOutput(lines: deduped.sorted { $0.rect.minY < $1.rect.minY },
                               allTextRects: allTextRects)
+    }
+
+    private static func dedupeTextRects(_ rects: [CGRect]) -> [CGRect] {
+        var kept: [CGRect] = []
+        for rect in rects {
+            if let index = kept.firstIndex(where: { existing in
+                let overlap = iou(existing, rect)
+                let areaA = existing.width * existing.height
+                let areaB = rect.width * rect.height
+                return overlap > 0.90 && min(areaA, areaB) / max(1, max(areaA, areaB)) > 0.85
+            }) {
+                let old = kept[index]
+                if rect.width * rect.height > old.width * old.height {
+                    kept[index] = rect
+                }
+            } else {
+                kept.append(rect)
+            }
+        }
+        return kept
     }
 
     private static func iou(_ a: CGRect, _ b: CGRect) -> CGFloat {
@@ -268,38 +307,59 @@ final class TextAnalyzer {
                 // CJK 没有拉丁字母，不能走下面的“拉丁占比”检查；直接交给语种检测。
                 return true
             }
+            // 显式俄语/阿拉伯语等非 CJK 源遇到 CJK 行：不是该源语言，跳过。
+            return false
         }
 
-        // 只对非 CJK 的拉丁文本做“像正常英文”的过滤。英文 OCR 面对中文界面时
-        // 会把笔画误识别成拉丁字母碎片（如 “MINFI ES”），这些伪英文不能盖中文界面。
-        if source == .english || (source == .auto && !hasCJK) {
-            guard looksLikeClearEnglish(text) else { return false }
-        }
+        let trimmedLower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // OK/No/On 只有两个字母，必须赶在 latin >= 3 之前放行，否则和 Yes/Off 不一致。
+        let tinyUI = ["yes", "no", "ok", "on", "off"].contains(trimmedLower)
+        if tinyUI { return true }
 
         let latin = text.unicodeScalars.filter { scalar in
             (65...90).contains(scalar.value) || (97...122).contains(scalar.value)
         }.count
-        guard latin >= 3 else { return false }
-
         let visible = text.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) }.count
         let ratio = Double(latin) / Double(max(visible, 1))
+        let letterCount = text.unicodeScalars.filter { CharacterSet.letters.contains($0) }.count
+        let hasNonASCIILetter = text.unicodeScalars.contains { scalar in
+            CharacterSet.letters.contains(scalar) &&
+                !(65...90).contains(scalar.value) && !(97...122).contains(scalar.value)
+        }
+
+        if source == .english {
+            // 英文源仍然只接受“像正常英文”的行。
+            guard looksLikeClearEnglish(text) else { return false }
+        } else if source == .auto {
+            if hasNonASCIILetter {
+                // 自动检测：西里尔/阿拉伯/泰文以及带变音的法德西葡越文本都要放行，
+                // 交给 Vision 自动识别和后续语种检测；不能再套“拉丁占比/清晰英文”。
+                return letterCount >= 2
+            }
+            guard looksLikeClearEnglish(text) else { return false }
+        } else {
+            // 显式非英语源：非拉丁脚本或带变音字母直接放行，不再要求 latin >= 3。
+            if hasNonASCIILetter { return letterCount >= 2 }
+        }
+
+        guard latin >= 3 else { return false }
         guard ratio >= 0.5 else { return false }
 
         let words = text.split { !$0.isLetter }.map(String.init)
         let hasLongWord = words.contains { $0.count >= 4 }
         let hasTwoWords = words.filter { $0.count >= 2 }.count >= 2
-        let tinyUI = ["yes", "no", "ok", "on", "off"].contains(text.trimmingCharacters(in: .whitespaces).lowercased())
-        return hasLongWord || hasTwoWords || tinyUI
+        return hasLongWord || hasTwoWords
     }
 
     /// 含等号或明显数学符号的文本不翻译；放在 CJK 分支之前，保证中文公式也被拦截。
     private func containsMathSymbols(_ text: String) -> Bool {
         if text.contains("=") { return true }
-        let strongMath = CharacterSet(charactersIn: "∠⊙△√∫∑∏∞πθαβγ≤≥≠±→←↔∪∩∈∉⊂⊃°×÷")
+        // 箭头在 README/工作流文案里很常见（capture → OCR → translate），不能当公式强信号。
+        let strongMath = CharacterSet(charactersIn: "∠⊙△√∫∑∏∞πθαβγ≤≥≠±∪∩∈∉⊂⊃°×÷")
         if text.unicodeScalars.contains(where: { strongMath.contains($0) }) { return true }
         // 连字符、斜杠、星号在普通界面里很常见（Wi-Fi、Copy/Paste、A/B），
         // 不能单独据此判定为公式；但两个以上 +/×/÷/^ 等符号密度较高时仍按公式处理。
-        let mathScalars = CharacterSet(charactersIn: "=+×÷^√∫∑∏∠△⊙≤≥≠∞′″±∓∂∇⇒→←↔∈∉⊂⊃∪∩")
+        let mathScalars = CharacterSet(charactersIn: "=+×÷^√∫∑∏∠△⊙≤≥≠∞′″±∓∂∇⇒∈∉⊂⊃∪∩")
         let mathCount = text.unicodeScalars.filter { mathScalars.contains($0) }.count
         let visibleCount = text.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) }.count
         if mathCount >= 2 && Double(mathCount) / Double(max(visibleCount, 1)) > 0.25 { return true }
@@ -352,6 +412,14 @@ final class TextAnalyzer {
         }.count
 
         let count = letterWords.count
+        // 两个以内的全大写 token（如 MINFI ES）且没有功能词/已知缩写，通常是 OCR 噪声。
+        // 不能用完整英文词典判断 known，否则 "ES" 这类词条会让 MINFI ES 漏过。
+        let knownAcronymCount = words.filter { Self.knownAcronyms.contains($0) }.count
+        if count <= 2,
+           rawWords.allSatisfy({ String($0) == String($0).uppercased() }),
+           functionCount == 0, knownAcronymCount == 0 {
+            return false
+        }
         if count >= 3 {
             // 三个词以上的正常文本：有功能词/词典词即可放行；型号、产品名和缩写
             // 不再一票否决。四个词以上的长行即使全是专有名词也放行，避免整段漏翻。
@@ -361,9 +429,11 @@ final class TextAnalyzer {
             return functionCount >= 1 || knownCount >= 1 || plausibleCount == 2
         }
         if count == 1 {
-            guard let word = words.first else { return false }
+            guard let word = words.first, let rawWord = rawWords.first.map(String.init) else { return false }
             if Self.commonEnglishWords.contains(word) || Self.knownAcronyms.contains(word) { return true }
-            if word.count >= 5, word != word.uppercased(), plausibleCount == 1 { return true }
+            // 用原始 token 判断全大写，不能先 lowercased 再和 uppercased 比较；
+            // 否则 MINFI 这种全大写伪英文会被当成普通词放行。
+            if rawWord.count >= 5, rawWord != rawWord.uppercased(), plausibleCount == 1 { return true }
             return false
         }
         return false
@@ -386,6 +456,22 @@ final class TextAnalyzer {
         if trimmed.range(of: #"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#,
                          options: .regularExpression) != nil { return true }
         if trimmed.contains("::") || trimmed.contains("->") { return true }
+        // 单个斜杠也可能只是 UI 对（Copy/Paste、On/Off），但 foo/bar、src/main
+        // 这类全小写双词路径片段应拦截；用两侧全小写且不是常见 UI 对来区分。
+        if !trimmed.contains(where: { $0.isWhitespace }), trimmed.contains("/"),
+           !trimmed.contains("//") {
+            let parts = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+            if parts.count == 2 {
+                let left = String(parts[0]), right = String(parts[1])
+                let uiPairs: Set<String> = ["copy", "paste", "on", "off", "yes", "no", "ok",
+                                            "up", "down", "a", "b", "w", "h", "and", "or"]
+                if left.count >= 2, right.count >= 2,
+                   left == left.lowercased(), right == right.lowercased(),
+                   !uiPairs.contains(left), !uiPairs.contains(right) {
+                    return true
+                }
+            }
+        }
         // 无空格的单个 token：只把下划线/反斜杠/连续斜杠/函数调用当作代码；
         // 单个句号、普通斜杠（Copy/Paste、On/Off）和括号（(Optional)）不算。
         if !trimmed.contains(where: { $0.isWhitespace }),
@@ -428,11 +514,23 @@ final class TextAnalyzer {
     private func detectLanguage(_ text: String) -> String? {
         let recognizer = NLLanguageRecognizer()
         recognizer.processString(text)
-        guard let language = recognizer.dominantLanguage else { return nil }
-        let confidence = recognizer.languageHypotheses(withMaximum: 3)[language] ?? 0
-        guard confidence >= 0.2 else { return nil }
-        guard let normalized = AppLanguage.normalized(language.rawValue) else { return nil }
-        return normalized.code
+        if let language = recognizer.dominantLanguage {
+            let confidence = recognizer.languageHypotheses(withMaximum: 3)[language] ?? 0
+            if confidence >= 0.2, let normalized = AppLanguage.normalized(language.rawValue) {
+                return normalized.code
+            }
+        }
+        // 短俄语/阿拉伯语/泰语常被 NL 误判成相邻语种（例如 Привет мир → kk），
+        // 但本应用只支持 ru/ar/th；按文字脚本兜底，避免自动模式整行丢失。
+        if text.unicodeScalars.contains(where: { (0x0400...0x04FF).contains($0.value) ||
+            (0x0500...0x052F).contains($0.value) }) { return "ru" }
+        if text.unicodeScalars.contains(where: { (0x0600...0x06FF).contains($0.value) ||
+            (0x0750...0x077F).contains($0.value) ||
+            (0x08A0...0x08FF).contains($0.value) }) { return "ar" }
+        if text.unicodeScalars.contains(where: { (0x0E00...0x0E7F).contains($0.value) }) { return "th" }
+        if text.unicodeScalars.contains(where: { (0x3040...0x30FF).contains($0.value) }) { return "ja" }
+        if text.unicodeScalars.contains(where: { (0xAC00...0xD7AF).contains($0.value) }) { return "ko" }
+        return nil
     }
 
     private func containsCJK(_ text: String) -> Bool {

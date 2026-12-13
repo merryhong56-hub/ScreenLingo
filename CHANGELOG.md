@@ -1,3 +1,32 @@
+## 1.3.3 — 2026-12-13
+
+### P0 锁屏与最终 UI 边界
+
+- **锁屏查询不再用 false 覆盖已知 true**：`screenLockedNow()` 改为 `Bool?`；`systemDidWake`、`sessionDidBecomeActive`、`startScanning` 只在查询到明确值时更新状态，查询不可用时保留当前状态。`scanOnce` 每轮入口再查一次锁屏；`hasBlockingSystemUI()` 增加 `loginwindow`、`ScreenSaverEngine` 并记录 owner。锁屏查询、锁屏通知、扫描入口都有日志点。
+- **最终 UI 更新加硬 guard**：`DispatchQueue.main.async` 在 apply 前检查工作已取消、generation、暂停、安全输入、系统模态和锁屏；任一条件失败调用 `overlay.clear()`。安全输入/系统模态分支从 `hideAll()` 改为 `clear()`，避免下一次 `showAll()` 把旧译文重新放出来。暂停扫描也改为清空而不是隐藏。
+
+### P1 语言、缓存与恢复
+
+- **非拉丁脚本**：`shouldTranslate()` 先按脚本判断；俄语/阿拉伯语/泰语/带变音的法德西葡越文本不再被 `latin >= 3` 和拉丁占比门槛拦掉。自动检测对非 ASCII 字母跳过“清晰英文”过滤；`autoVisionLanguages` 从 `AppLanguage` 派生，补齐 ar/th/vi。NL 把短俄语误判成哈萨克语时按 Cyril 脚本兜底为 ru；阿拉伯/泰/日/韩也有脚本兜底。
+- **服务层缓存**：`TranslationService.resetFailures()` 同时清空 `cache`；重试或语言包 ready 不再命中旧译文。
+- **在线取消/部分失败**：`myMemoryOne` 重新抛出 `CancellationError`，`myMemoryTranslate` 改为 throwing task group；取消后不再写 45 秒负缓存或译文缓存。AppDelegate 统计期望文本与实际译文数量，缺失时显示橙色“缺少 N/M 条译文”，不再误报绿色。
+- **OCR 取消检查**：`analyzeFull` 在 `handler.perform` 后、observation 循环、颜色采样前、去重前检查 `Task.isCancelled`。Vision `perform` 本身不能中断，文档改成“取消阻止后续颜色采样/翻译/UI”，不再承诺“旧任务不会继续 OCR”。
+- **长译文几何**：`allTextRects` 先做近似框去重；Paragraph 与内部单行框按包含关系排除；`maxHeight` 以估算单行高为基准，`hardCap = 单行高 × 2.5`，不再用整段高度当最小高度。识别结果也按包含关系去重，避免整段和内部单行同时各画一层。
+- **两字母 UI 词**：`OK/No/On` 在 `latin >= 3` 之前放行，和 `Yes/Off` 一致。
+- **语言包 ready**：`onReady` 清失败/缓存后，运行中自动 `restartIfRunning()`，静态页面无需等 changed 才恢复。控制窗 `refresh(false)` 不再无条件覆盖橙色失败原因。
+- **自动检测提示**：目标/源语言变化会重置 `autoLanguagePromptShown`；候选从 `AppLanguage` 派生并排除目标语言；“准备缺失语言包…”打开实际缺失的第一个 pair，不再固定 en→target。
+- **同源同目标**：`beginScanning()` 显式拦截 `source == target` 并提示，不再静默返回空结果。
+- **默认黑名单迁移**：新增 `filterDefaultsVersion`；只有无任何既有设置的真正新安装才应用默认 Xcode/Terminal/1Password 等排除列表，升级用户保持空列表，避免隐性行为变更。
+- **应用选择器**：运行中应用不再只列 `.regular`；增加 `/Applications`、`/System/Applications`、`~/Applications` 已安装应用，白名单可提前添加未运行应用。
+- **技术标识反向边界**：`foo/bar`、`src/main` 这类全小写单斜杠 token 拦截；`Copy/Paste`、`On/Off` 放行。`MINFI` 改用原始 token 判断全大写，不再被 lowercased 比较误放行。
+- **旧任务/保护状态**：显示器移除的异步闭包加 generation guard；`ScreenState` 增加保护签名，输入保护区变化但屏幕 hash 不变时强制重扫。
+- **缓存 key**：AppDelegate 持久缓存保留大小写和句末标点，Hello. / Hello! / HELLO 不再共享同一条译文。
+- **箭头文案**：`→`/`←`/`↔` 不再单独判为数学公式，README 工作流文案可以正常翻译。
+
+### 版本
+
+- 1.3.3 / build 9。安装包 `ScreenLingo-1.3.3.zip`。
+
 ## 1.3.2 — 2026-12-13
 
 ### 边界修复（对应 1.3.1 只读审查 P0）

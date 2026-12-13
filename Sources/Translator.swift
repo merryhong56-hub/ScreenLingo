@@ -35,12 +35,14 @@ actor TranslationService {
 
     // MARK: - 语言包状态
 
-    /// 语言包安装完成/用户点重试时清掉失败状态与在线负缓存，下次扫描会重新尝试。
+    /// 语言包安装完成/用户点重试时清掉失败状态、在线负缓存和翻译缓存，
+    /// 避免重试仍命中服务层旧译文。
     func resetFailures() {
         failedPairs.removeAll()
         onlineFailureUntil.removeAll()
         localSessions.removeAll()
         lastOnlineRequestAt = 0
+        cache.removeAll()
     }
 
     func installedStatus(from: String, to: String) async -> Bool {
@@ -87,6 +89,8 @@ actor TranslationService {
         case .local:
             try Task.checkCancellation()
             let translated = try await localTranslate(pending, from: from, to: to)
+            // 取消发生在翻译过程中时，不能在取消后写缓存或返回部分结果。
+            try Task.checkCancellation()
             for (source, target) in translated {
                 result[source] = target
                 cache[cacheKey(from: from, to: to, text: source, mode: mode)] = target
@@ -99,7 +103,9 @@ actor TranslationService {
             }
             try Task.checkCancellation()
             lastOnlineRequestAt = Date().timeIntervalSince1970
-            let translated = await myMemoryTranslate(pending, from: from, to: to)
+            let translated = try await myMemoryTranslate(pending, from: from, to: to)
+            // 切应用/锁屏会取消当前扫描；取消后不能写译文缓存，更不能写 45 秒负缓存。
+            try Task.checkCancellation()
             for (source, target) in translated {
                 result[source] = target
                 cache[cacheKey(from: from, to: to, text: source, mode: mode)] = target
@@ -195,23 +201,24 @@ actor TranslationService {
         }
     }
 
-    private func myMemoryTranslate(_ texts: [String], from: String, to: String) async -> [String: String] {
+    private func myMemoryTranslate(_ texts: [String], from: String, to: String) async throws -> [String: String] {
         let source = myMemoryCode(from)
         let target = myMemoryCode(to)
         var result: [String: String] = [:]
         let chunkSize = 4
 
         for chunkStart in stride(from: 0, to: texts.count, by: chunkSize) {
+            try Task.checkCancellation()
             let chunk = Array(texts[chunkStart..<min(chunkStart + chunkSize, texts.count)])
-            await withTaskGroup(of: (String, String?).self) { group in
+            try await withThrowingTaskGroup(of: (String, String?).self) { group in
                 for text in chunk {
                     group.addTask { [source, target] in
-                        if Task.isCancelled { return (text, nil) }
-                        let translated = await Self.myMemoryOne(text: text, source: source, target: target)
+                        if Task.isCancelled { throw CancellationError() }
+                        let translated = try await Self.myMemoryOne(text: text, source: source, target: target)
                         return (text, translated)
                     }
                 }
-                for await (text, translated) in group {
+                for try await (text, translated) in group {
                     if let translated { result[text] = translated }
                 }
             }
@@ -219,7 +226,7 @@ actor TranslationService {
         return result
     }
 
-    private static func myMemoryOne(text: String, source: String, target: String) async -> String? {
+    private static func myMemoryOne(text: String, source: String, target: String) async throws -> String? {
         guard text.utf8.count <= 460 else { return nil }
         var components = URLComponents(string: "https://api.mymemory.translated.net/get")
         components?.queryItems = [
@@ -242,6 +249,9 @@ actor TranslationService {
             if text.uppercased().contains("MYMEMORY WARNING") { return nil }
             text = Self.unescapeHTML(text)
             return text
+        } catch is CancellationError {
+            // 取消不是“翻译失败”，不能被吞成 nil 后写入 45 秒负缓存。
+            throw CancellationError()
         } catch {
             return nil
         }

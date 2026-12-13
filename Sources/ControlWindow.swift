@@ -67,8 +67,12 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
         guard startButton != nil else { return }
         startButton.title = running ? "停止屏幕翻译" : "开始屏幕翻译"
         if !running {
-            statusMessage = "已停止"
-            statusColor = .secondaryLabelColor
+            // 不要无条件覆盖失败原因：缺语言包/权限失败时用户从 Dock 打开控制窗，
+            // 仍应看到橙色原因；只有正常“正在翻译”状态停掉时才显示已停止。
+            if statusMessage == "正在实时翻译屏幕" || statusMessage == "正在启动屏幕翻译…" || statusMessage.isEmpty {
+                statusMessage = "已停止"
+                statusColor = .secondaryLabelColor
+            }
         } else if statusMessage == "已停止" || statusMessage.isEmpty {
             statusMessage = "正在实时翻译屏幕"
             statusColor = .systemGreen

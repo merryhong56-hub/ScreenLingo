@@ -315,10 +315,13 @@ final class OverlayView: NSView {
 
     private func draw(_ block: AnimatedBlock) {
         let vertical = verticalBounds(for: block)
-        // 没有相邻块时不能退化为整屏；最多允许当前行高度的 2.5 倍。
-        let hardCap = max(block.currentRect.height, block.currentRect.height * 2.5)
+        // 以“单行高度”而不是整个多行段落高度作为几何基准。Vision 对多行段落返回的
+        // boundingBox 可能包含多行；拿整块高度当 2.5 倍上限会放大译文、压住邻行。
+        let lineHeight = estimatedLineHeight(for: block)
+        let hardCap = lineHeight * 2.5
         let gap = max(0, vertical.bottom - vertical.top)
-        let maxHeight = max(block.currentRect.height, min(gap, hardCap))
+        let maxHeight = min(gap, hardCap)
+        guard maxHeight >= 6 else { return }
         var fontSize = block.currentFont
         var attributes = makeAttributes(block: block, fontSize: fontSize, color: block.currentColor)
         var measured = measure(text: block.text, attributes: attributes, width: block.currentRect.width + 1).size
@@ -334,7 +337,7 @@ final class OverlayView: NSView {
         }
 
         let truncated = measured.height > maxHeight + 0.5 || measured.width > block.currentRect.width + 3
-        let textHeight = min(max(block.currentRect.height, ceil(measured.height)), maxHeight)
+        let textHeight = min(max(min(lineHeight, maxHeight), ceil(measured.height)), maxHeight)
         let desiredY = block.currentRect.midY - textHeight / 2
         let y = min(max(desiredY, vertical.top), max(vertical.top, vertical.bottom - textHeight))
         let textRect = CGRect(x: block.currentRect.minX,
@@ -366,6 +369,13 @@ final class OverlayView: NSView {
         context.restoreGState()
     }
 
+    /// 估算单行文字高度：多行段落的 Vision 框高度不能直接当行高。
+    private func estimatedLineHeight(for block: AnimatedBlock) -> CGFloat {
+        let fontLine = max(8, ceil(block.currentFont * 1.25))
+        // 单行框高度通常略大于字号；多行段落则取字号行高，避免把整段高度当作下限。
+        return min(max(8, block.currentRect.height), fontLine)
+    }
+
     /// 当前块上下最近的障碍边界：已显示译文、本次 OCR 的所有源行、输入保护区。
     /// 不能只看已翻译块，否则屏幕上只有一条英文时会退化为整屏高度。
     private func verticalBounds(for block: AnimatedBlock) -> (top: CGFloat, bottom: CGFloat) {
@@ -377,10 +387,16 @@ final class OverlayView: NSView {
         func consider(_ rect: CGRect) {
             guard !rect.isNull, rect.width > 1, rect.height > 1,
                   rect.maxX > xRange.minX, rect.minX < xRange.maxX else { return }
-            // 当前行自己的源矩形/译文块不作为障碍；只有真正离开当前行的邻居才参与边界。
+            // 当前行本身、段落框与内部单行框之间的包含关系，都不应被当作“邻行障碍”。
+            // 旧版只排除垂直相交 ≥45% 的框，段落内的小单行会漏进来，压缩长译文可用空间。
             let intersect = rect.intersection(block.currentRect)
-            if !intersect.isNull, intersect.height >= block.currentRect.height * 0.45 {
-                return
+            if !intersect.isNull {
+                if block.currentRect.contains(rect) || rect.contains(block.currentRect) {
+                    return
+                }
+                if intersect.height >= block.currentRect.height * 0.45 {
+                    return
+                }
             }
             if rect.maxY <= midY {
                 top = max(top, rect.maxY + 1)

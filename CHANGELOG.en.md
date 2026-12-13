@@ -1,3 +1,25 @@
+## 1.3.3 — 2026-12-13
+
+### P0 lock-screen and final UI boundaries
+
+- `screenLockedNow()` now returns `Bool?`; wake/session/start paths never overwrite a known `true` with an unknown/false query. `scanOnce()` rechecks the lock state at entry; `loginwindow` and `ScreenSaverEngine` are added to blocking system UI, with owner logging.
+- The final main-queue apply now guards cancellation, generation, pause, secure input, blocking system UI and lock state; failure calls `overlay.clear()`. Secure-input and system-modal branches now clear instead of only hiding, and pause also clears stale translations.
+
+### P1 language, cache and recovery
+
+- Script-aware filtering: Russian/Arabic/Thai and accented Latin no longer fail the Latin-ratio gate; auto OCR languages are derived from `AppLanguage` (ar/th/vi included), with Cyrillic/Arabic/Thai/Japanese/Korean script fallbacks when NL misclassifies short text.
+- `resetFailures()` clears the service translation cache too; retry and language-pack readiness no longer return stale translations.
+- Online cancellation is rethrown instead of swallowed; a cancelled request writes no 45 s negative cache. Partial batch failures are counted and shown as orange “missing N/M translations” rather than green.
+- OCR cancellation checkpoints after `handler.perform`, inside the observation loop, before color sampling and dedupe. Vision `perform` itself is not interruptible, so docs now say cancellation stops later stages rather than claiming OCR is aborted.
+- Long-text geometry is based on an estimated single-line height, with paragraph/nested-line containment excluded and near-duplicate rects removed. Recognition results are also deduplicated by containment so a paragraph and its inner lines do not paint two layers.
+- `OK/No/On` are allowed before the three-letter Latin gate; `foo/bar`/`src/main` are rejected while `Copy/Paste`/`On/Off` pass; `MINFI` uses the original token for the uppercase check.
+- Language-pack readiness restarts a running scan; auto-detection prompts reset on language changes and open the first actually missing pair; source == target is rejected; default exclusion lists only apply to genuinely new installs; the app picker lists installed non-running apps; display removal has a generation guard and protection changes force a rescan.
+- Persistent cache keys keep case and terminal punctuation; workflow arrows (`→`) no longer count as math formulas.
+
+### Version
+
+- 1.3.3 / build 9. Package: `ScreenLingo-1.3.3.zip`.
+
 ## 1.3.2 — 2026-12-13
 
 ### Boundary fixes (review P0)

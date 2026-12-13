@@ -28,9 +28,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var sessionInactive = false
     private var screenLocked = false
     private var autoLanguagePromptShown = false
+    private var pendingMissingLanguageCodes: [String] = []
 
     private var isPaused: Bool { sessionInactive || screenLocked }
-    private var screenStates: [CGDirectDisplayID: (hash: UInt64, blocks: [OverlayBlock], thumbnail: [UInt8])] = [:]
+    private typealias ScreenState = (hash: UInt64, blocks: [OverlayBlock], thumbnail: [UInt8], protection: UInt64)
+    private var screenStates: [CGDirectDisplayID: ScreenState] = [:]
     private var permissionAlertShown = false
     private var translationCache: [String: String] = [:]
     private var captureFailures = 0
@@ -77,7 +79,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(activateFromSecondInstance),
             name: Notification.Name("com.merryhong.screentranslator.activate"), object: nil)
-        screenLocked = screenLockedNow()
+        refreshScreenLocked()
         if CommandLine.arguments.contains("--autostart") {
             Task { await beginScanning() }
         } else {
@@ -127,6 +129,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func applySource(_ language: AppLanguage) {
         guard language != settings.source else { return }
         settings.source = language
+        autoLanguagePromptShown = false
+        pendingMissingLanguageCodes = []
         restartIfRunning()
         control.refreshSettings()
     }
@@ -134,6 +138,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func applyTarget(_ language: AppLanguage) {
         guard language != settings.target else { return }
         settings.target = language
+        // 目标语言变了，自动检测缺包提示和候选集合都要重新检查。
+        autoLanguagePromptShown = false
+        pendingMissingLanguageCodes = []
         restartIfRunning()
         control.refreshSettings()
     }
@@ -396,15 +403,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func openLanguageWindow() {
+    private func preferredLanguagePackSource() -> AppLanguage {
+        if settings.source != .auto { return settings.source }
+        if let first = pendingMissingLanguageCodes.first,
+           let language = AppLanguage.normalized(first), language != settings.target {
+            return language
+        }
+        return AppLanguage.allCases.first { $0 != .auto && $0 != settings.target } ?? .english
+    }
+
+    private func showLanguageWindow(source: AppLanguage) {
         // 不静默修改引擎；准备语言包只是辅助操作，用户取消不应改变当前翻译引擎。
-        languageWindow.show(source: settings.source, target: settings.target) { [weak self] in
+        languageWindow.show(source: source, target: settings.target) { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
                 await self.translator.resetFailures()
                 self.translationCache.removeAll()
+                // 语言包 ready 后旧失败状态/缓存已清，但静止画面不会产生 changed；
+                // 运行中重启扫描，确保缺失语言包的行立即重新出现。
+                if self.running {
+                    self.restartIfRunning()
+                }
             }
         }
+    }
+
+    @objc private func openLanguageWindow() {
+        showLanguageWindow(source: preferredLanguagePackSource())
     }
 
     @objc private func openPrivacySettings() {
@@ -455,16 +480,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// 屏幕锁定状态。NSWorkspace.sessionDidResign 只覆盖会话切换，
     /// 普通锁屏必须读 CGSession 字典或监听 com.apple.screenIsLocked。
-    private func screenLockedNow() -> Bool {
-        if let dict = CGSessionCopyCurrentDictionary() as? [String: Any] {
-            if let number = dict["CGSSessionScreenIsLocked"] as? NSNumber {
-                return number.boolValue
-            }
-            if let locked = dict["CGSSessionScreenIsLocked"] as? Bool {
-                return locked
-            }
+    private func screenLockedNow() -> Bool? {
+        // 不需要每 0.1 秒打日志：正常未锁屏的会话字典里可能根本没有这个键。
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return nil }
+        if let number = dict["CGSSessionScreenIsLocked"] as? NSNumber {
+            return number.boolValue
         }
-        return false
+        if let locked = dict["CGSSessionScreenIsLocked"] as? Bool {
+            return locked
+        }
+        return nil
+    }
+
+    /// 查询锁屏状态。查询不可用时只保留当前已知状态，绝不用 false 覆盖 true；
+    /// 也不能反过来把“会话字典没有锁屏键”当成 locked，否则正常桌面会永远暂停。
+    private func refreshScreenLocked() {
+        guard let locked = screenLockedNow() else { return }
+        let previous = screenLocked
+        screenLocked = locked
+        if previous != locked { STLog.log("screenLock changed \(previous) -> \(locked)") }
+    }
+
+    private func noteScreenLockedForScan() {
+        guard !screenLocked else { return }
+        screenLocked = true
+        STLog.log("scanOnce blocked: screen is locked")
     }
 
     private func pauseScanning(reason: String) {
@@ -474,7 +514,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         cancelCurrentScan()
         timer?.invalidate()
         timer = nil
-        overlay.hideAll()
+        overlay.clear()
         screenStates.removeAll()
         control.showStatus(reason, color: .systemOrange)
         updateStatusIcon()
@@ -502,6 +542,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func screenDidLock() {
         screenLocked = true
+        STLog.log("screenDidLock: screenLocked=true")
         guard running else { return }
         pauseScanning(reason: "屏幕已锁定，翻译暂停")
     }
@@ -519,7 +560,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         captureBackoffUntil = 0
         captureFailures = 0
         // 唤醒时可能还停在锁屏画面；锁屏就不要先扫一帧。
-        screenLocked = screenLockedNow()
+        refreshScreenLocked()
         generation += 1
         cancelCurrentScan()
         if isPaused {
@@ -541,7 +582,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func sessionDidBecomeActive() {
         sessionInactive = false
-        screenLocked = screenLockedNow()
+        refreshScreenLocked()
         guard running, !isPaused else { return }
         resumeScanningIfPossible()
     }
@@ -567,6 +608,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         starting = true
         defer { starting = false }
         STLog.log("beginScanning, source=\(settings.source.code) target=\(settings.target.code) engine=\(settings.engine.rawValue)")
+        if settings.source != .auto, settings.source.code == settings.target.code {
+            control.showStatus("源语言和目标语言相同，无法翻译", color: .systemOrange)
+            let alert = NSAlert()
+            alert.messageText = "源语言和目标语言相同"
+            alert.informativeText = "请把源语言或目标语言改成不同语言；相同语言之间没有可执行的翻译。"
+            alert.addButton(withTitle: "知道了")
+            alert.runModal()
+            return
+        }
         captureFailures = 0
         captureBackoffUntil = 0
         control.showStatus("正在检查屏幕录制权限…", color: .systemOrange)
@@ -613,21 +663,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func checkAutoLanguagePacks() async {
         guard !autoLanguagePromptShown else { return }
         autoLanguagePromptShown = true
-        let candidates = ["en", "ja", "ko", "fr", "de", "es", "ru", "pt", "it"]
+        // 候选从 AppLanguage 派生，补齐 zh/ar/th/vi；排除目标语言本身，避免 en→en 这类无效语言对。
+        let candidates = AppLanguage.allCases
+            .filter { $0 != .auto && $0 != settings.target }
+            .map(\.code)
         var missing: [String] = []
         for code in candidates {
             let installed = await translator.installedStatus(from: code, to: settings.target.code)
             if !installed { missing.append(code) }
         }
+        pendingMissingLanguageCodes = missing
         guard !missing.isEmpty else { return }
         control.showStatus("自动检测缺少语言包：\(missing.joined(separator: "/"))", color: .systemOrange)
         let alert = NSAlert()
         alert.messageText = "自动检测需要多套离线语言包"
         alert.informativeText = "当前目标语言缺少 \(missing.joined(separator: "、")) 的语言包。可以继续使用自动检测，识别到这些语言的行会显示“部分翻译失败”；也可以先固定源语言，或到系统设置下载对应语言包。"
         alert.addButton(withTitle: "继续自动检测")
-        alert.addButton(withTitle: "准备英语包…")
-        if alert.runModal() == .alertSecondButtonReturn {
-            openLanguageWindow()
+        alert.addButton(withTitle: "准备缺失语言包…")
+        if alert.runModal() == .alertSecondButtonReturn,
+           let first = missing.first,
+           let language = AppLanguage.normalized(first) {
+            showLanguageWindow(source: language)
         }
     }
 
@@ -636,7 +692,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         generation += 1
         running = true
         sessionInactive = false
-        screenLocked = screenLockedNow()
+        refreshScreenLocked()
         scanTask?.cancel()
         scanTask = nil
         busy = false
@@ -801,8 +857,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// 系统授权/密码等模态窗口出现时，先隐藏译文层，避免盖住系统提示
+    private static func protectionSignature(_ rects: [CGRect]) -> UInt64 {
+        var hasher = Hasher()
+        for rect in rects.sorted(by: { ($0.minY, $0.minX) < ($1.minY, $1.minX) }) {
+            hasher.combine(Int(rect.minX.rounded()))
+            hasher.combine(Int(rect.minY.rounded()))
+            hasher.combine(Int(rect.width.rounded()))
+            hasher.combine(Int(rect.height.rounded()))
+        }
+        return UInt64(bitPattern: Int64(hasher.finalize()))
+    }
+
     static func hasBlockingSystemUI() -> Bool {
-        let blockedOwners: Set<String> = ["universalAccessAuthWarn", "SecurityAgent", "CoreServicesUIAgent"]
+        let blockedOwners: Set<String> = [
+            "universalAccessAuthWarn", "SecurityAgent", "CoreServicesUIAgent",
+            "loginwindow", "ScreenSaverEngine"
+        ]
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
         for w in list {
             let owner = w[kCGWindowOwnerName as String] as? String ?? ""
@@ -811,6 +881,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard layer <= 8 else { continue }
             if let b = w[kCGWindowBounds as String] as? [String: CGFloat],
                b["Width"] ?? 0 > 60, b["Height"] ?? 0 > 20 {
+                STLog.log("blocking system UI owner=\(owner) layer=\(layer)")
                 return true
             }
         }
@@ -858,9 +929,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func scanOnce() {
         guard running, !busy, !isPaused else { return }
+        // 锁屏通知可能延迟/丢失；每轮扫描入口再查一次，查询不可用时不阻断。
+        if screenLockedNow() == true {
+            noteScreenLockedForScan()
+            pauseScanning(reason: "屏幕已锁定，翻译暂停")
+            return
+        }
         // 系统密码框/钥匙串等安全输入状态下，不读取、不覆盖屏幕，避免泄露或遮挡。
         if IsSecureEventInputEnabled() {
-            overlay.hideAll()
+            overlay.clear()
             screenStates.removeAll()
             control.showStatus("检测到安全输入（密码框），翻译已暂停", color: .systemOrange)
             return
@@ -877,7 +954,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         lastActiveBundleID = activeBundle
         if Self.hasBlockingSystemUI() {
-            overlay.hideAll()
+            overlay.clear()
             screenStates.removeAll()
             return
         }
@@ -940,7 +1017,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // 去掉已离开的显示器
             let activeIDs = Set(shots.map { $0.displayID })
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, self.generation == currentGeneration else { return }
                 for id in self.screenStates.keys where !activeIDs.contains(id) {
                     self.overlay.remove(displayID: id)
                     self.screenStates[id] = nil
@@ -960,8 +1037,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 STLog.log("focus protected regions=\(protectedByDisplay.mapValues { $0.count })")
             }
 
+            let protectionSignatureByDisplay = Dictionary(shots.map { shot in
+                (shot.displayID, Self.protectionSignature(protectedByDisplay[shot.displayID] ?? []))
+            }, uniquingKeysWith: { first, _ in first })
             let changed = shots.filter { shot in
                 guard let state = statesSnapshot[shot.displayID] else { return true }
+                // 保护集合（输入框/自己窗口）变化时即使像素 hash 不变也要重扫，
+                // 否则被保护移除的译文不会恢复。
+                if state.protection != (protectionSignatureByDisplay[shot.displayID] ?? 0) { return true }
                 if state.hash == shot.hash { return false }
                 return Self.thumbnailDiffers(old: state.thumbnail, new: shot.thumbnail)
             }
@@ -1006,7 +1089,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         translations[cacheKey] = term
                         continue
                     }
-                    let stableText = line.text.lowercased().filter { $0.isLetter || $0.isNumber }
+                    // 保留大小写和句末标点：Hello. / Hello! / HELLO 不应共享同一条译文。
+                    let stableText = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
                     let persistentKey = "\(engine.rawValue)|\(target.code)|\(line.sourceCode)|\(stableText)"
                     if let cached = translationCache[persistentKey] {
                         translations[cacheKey] = cached
@@ -1027,7 +1111,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 for (key, value) in result {
                     translations["\(sourceCode)|\(key)"] = value
                     if translationCache.count > 3000 { translationCache.removeAll(keepingCapacity: true) }
-                    let stable = key.lowercased().filter { $0.isLetter || $0.isNumber }
+                    let stable = key.trimmingCharacters(in: .whitespacesAndNewlines)
                     translationCache["\(engine.rawValue)|\(target.code)|\(sourceCode)|\(stable)"] = value
                 }
             }
@@ -1058,7 +1142,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
 
-            STLog.log("translated entries=\(translations.count) failures=\(partialFailures.count)")
+            let expectedCount = textGroups.values.reduce(0) { $0 + $1.count }
+            let missingCount = textGroups.reduce(0) { partial, group in
+                partial + group.value.filter { translations["\(group.key)|\($0)"] == nil }.count
+            }
+            if missingCount > 0 {
+                partialFailures.append("缺少 \(missingCount)/\(expectedCount) 条译文")
+            }
+            STLog.log("translated entries=\(translations.count) expected=\(expectedCount) missing=\(missingCount) failures=\(partialFailures.count)")
             let changedThumbnails: [CGDirectDisplayID: [UInt8]] = Dictionary(changed.map { ($0.displayID, $0.thumbnail) },
                                                                              uniquingKeysWith: { first, _ in first })
             var results: [ScreenResult] = []
@@ -1088,13 +1179,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                             sourceRects: output.allTextRects))
             }
 
+            let uiTaskCancelled = Task.isCancelled
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.running, self.generation == currentGeneration else { return }
+                guard let self,
+                      self.running,
+                      !uiTaskCancelled,
+                      self.generation == currentGeneration,
+                      !self.isPaused,
+                      !IsSecureEventInputEnabled(),
+                      !Self.hasBlockingSystemUI(),
+                      self.screenLockedNow() != true else {
+                    self?.overlay.clear()
+                    return
+                }
                 self.overlay.coverBackground = cover
                 self.overlay.apply(results)
                 for result in results {
                     let thumbnail = changedThumbnails[result.displayID] ?? []
-                    self.screenStates[result.displayID] = (result.hash, result.blocks, thumbnail)
+                    self.screenStates[result.displayID] = (result.hash, result.blocks, thumbnail,
+                                                           protectionSignatureByDisplay[result.displayID] ?? 0)
                 }
                 if partialFailures.isEmpty {
                     self.control.showStatus("正在实时翻译屏幕", color: .systemGreen)
@@ -1151,14 +1254,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return true
     }
 
+    private func installedApplicationNames() -> [(String, String)] {
+        var result: [(String, String)] = []
+        let roots = ["/Applications", "/System/Applications", NSHomeDirectory() + "/Applications"]
+        let fm = FileManager.default
+        for root in roots {
+            guard let urls = try? fm.contentsOfDirectory(at: URL(fileURLWithPath: root),
+                                                         includingPropertiesForKeys: nil) else { continue }
+            for url in urls where url.pathExtension == "app" {
+                guard let bundle = Bundle(url: url), let id = bundle.bundleIdentifier,
+                      id != Bundle.main.bundleIdentifier else { continue }
+                var name = fm.displayName(atPath: url.path)
+                if name.hasSuffix(".app") { name = String(name.dropLast(4)) }
+                result.append((id, name))
+            }
+        }
+        return result
+    }
+
     @objc private func presentExcludedAppsPicker() {
         var seen = Set<String>()
         var apps: [(String, String)] = []
+        // 运行中的应用不再只筛 .regular：菜单栏/辅助类应用也应能被排除。
         for app in NSWorkspace.shared.runningApplications {
-            guard app.activationPolicy == .regular, let id = app.bundleIdentifier,
+            guard let id = app.bundleIdentifier,
                   id != Bundle.main.bundleIdentifier, !seen.contains(id) else { continue }
             seen.insert(id)
             apps.append((id, app.localizedName ?? id))
+        }
+        // 未运行但已安装的应用也加入列表，白名单模式可以提前添加。
+        for (id, name) in installedApplicationNames() where !seen.contains(id) {
+            seen.insert(id)
+            apps.append((id, name))
         }
         // 桌面背景属于 Finder；单独列出，方便控制桌面是否翻译。
         if !seen.contains("com.apple.finder") {

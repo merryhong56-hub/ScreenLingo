@@ -165,6 +165,7 @@ final class Settings {
         static let includedBundleIDs = "includedBundleIDs"
         static let appFilterMode = "appFilterMode"
         static let keyboardProtectionPrompted = "keyboardProtectionPrompted"
+        static let filterDefaultsVersion = "filterDefaultsVersion"
     }
 
     private init() {}
@@ -260,7 +261,18 @@ final class Settings {
                     ?? defaults.stringArray(forKey: Key.excludedApps) {
                 return legacy
             }
-            return appFilterMode == .exclude ? Self.defaultExcludedBundleIDs : []
+            // 默认黑名单只应作用于真正的新安装。升级用户如果从未保存过列表，
+            // 不能因为缺少 excludedBundleIDs 就突然被排除 Xcode/Terminal/1Password。
+            if appFilterMode == .exclude, defaults.integer(forKey: Key.filterDefaultsVersion) == 0 {
+                let hasExistingSettings = defaults.object(forKey: Key.source) != nil ||
+                    defaults.object(forKey: Key.target) != nil ||
+                    defaults.object(forKey: Key.engine) != nil ||
+                    defaults.object(forKey: Key.interval) != nil ||
+                    defaults.object(forKey: Key.onlineConsent) != nil
+                defaults.set(1, forKey: Key.filterDefaultsVersion)
+                return hasExistingSettings ? [] : Self.defaultExcludedBundleIDs
+            }
+            return []
         }
         set {
             let key = appFilterMode == .exclude ? Key.excludedBundleIDs : Key.includedBundleIDs
