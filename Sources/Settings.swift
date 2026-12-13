@@ -204,7 +204,10 @@ final class Settings {
 
     var interval: Double {
         get {
-            guard defaults.object(forKey: Key.interval) != nil else { return 0.6 }
+            // 默认使用 0.1 秒，与界面下拉框的首项一致。旧版默认 0.6 秒但控制窗
+            // 因 selectItem(at: 0) 显示成 0.1 秒，用户以为已经是最高刷新率，
+            // 实际却慢 6 倍。这里把实际值与界面显示统一到 0.1 秒。
+            guard defaults.object(forKey: Key.interval) != nil else { return 0.1 }
             return min(3.0, max(0.1, defaults.double(forKey: Key.interval)))
         }
         set { defaults.set(min(3.0, max(0.1, newValue)), forKey: Key.interval) }
