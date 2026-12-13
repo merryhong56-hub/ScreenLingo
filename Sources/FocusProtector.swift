@@ -39,6 +39,8 @@ final class FocusProtector {
         }
 
         let system = AXUIElementCreateSystemWide()
+        // 目标应用卡死时 AX 调用可能阻塞数秒，进而卡住整个覆盖层；设置短超时。
+        AXUIElementSetMessagingTimeout(system, 0.2)
         var focusedRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString,
                                             &focusedRef) == .success,
@@ -47,6 +49,7 @@ final class FocusProtector {
             return []
         }
         let element = focusedRef as! AXUIElement
+        AXUIElementSetMessagingTimeout(element, 0.2)
 
         guard let role = stringAttribute(element, kAXRoleAttribute) else { return [] }
         let editableRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]
@@ -59,7 +62,9 @@ final class FocusProtector {
               frame.width.isFinite, frame.height.isFinite else {
             return []
         }
-        cachedRegions = [Region(rect: frame)]
+        // 外扩一点，覆盖光标、选中高亮和文字抗锯齿边缘；否则 OCR 框与输入框
+        // 只相交一条边时，译文仍可能压在输入内容上。
+        cachedRegions = [Region(rect: frame.insetBy(dx: -8, dy: -8))]
         return cachedRegions
     }
 

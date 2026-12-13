@@ -6,6 +6,7 @@ enum TranslationFailure: LocalizedError {
     case notInstalled(from: String, to: String)
     case unsupportedPair(from: String, to: String)
     case requestFailed
+    case onlineUnavailable
 
     var errorDescription: String? {
         switch self {
@@ -15,6 +16,8 @@ enum TranslationFailure: LocalizedError {
             return "系统不支持 \(from) → \(to) 的翻译"
         case .requestFailed:
             return "翻译请求失败"
+        case .onlineUnavailable:
+            return "在线翻译暂时不可用（可能额度用尽或网络失败），可切换到本地翻译"
         }
     }
 }
@@ -23,6 +26,9 @@ actor TranslationService {
     private var localSessions: [String: TranslationSession] = [:]
     private var cache: [String: String] = [:]
     private var failedPairs: Set<String> = []
+    /// 在线失败的文本短时间内不再重试，避免 0.1 秒档把匿名额度瞬间打光。
+    private var onlineFailureUntil: [String: Double] = [:]
+    private var lastOnlineRequestAt: Double = 0
 
     // MARK: - 语言包状态
 
@@ -40,14 +46,19 @@ actor TranslationService {
         var result: [String: String] = [:]
         var pending: [String] = []
 
+        let now = Date().timeIntervalSince1970
         for text in texts {
             let key = cacheKey(from: from, to: to, text: text)
             if let cached = cache[key] {
                 result[text] = cached
-            } else if !pending.contains(text) {
+                continue
+            }
+            if mode == .online, let until = onlineFailureUntil[key], until > now {
+                continue
+            }
+            if !pending.contains(text) {
                 pending.append(text)
             }
-            if result[text] == nil && cache[key] != nil { continue }
         }
         if pending.isEmpty { return result }
 
@@ -59,10 +70,24 @@ actor TranslationService {
                 cache[cacheKey(from: from, to: to, text: source)] = target
             }
         case .online:
+            let now = Date().timeIntervalSince1970
+            let wait = max(0, 0.65 - (now - lastOnlineRequestAt))
+            if wait > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            }
+            lastOnlineRequestAt = Date().timeIntervalSince1970
             let translated = await myMemoryTranslate(pending, from: from, to: to)
             for (source, target) in translated {
                 result[source] = target
                 cache[cacheKey(from: from, to: to, text: source)] = target
+            }
+            // 负缓存：失败或超长的文本 45 秒内不再发网络请求。
+            let failed = Set(pending).subtracting(translated.keys)
+            for source in failed {
+                onlineFailureUntil[cacheKey(from: from, to: to, text: source)] = Date().timeIntervalSince1970 + 45
+            }
+            if translated.isEmpty, !pending.isEmpty {
+                throw TranslationFailure.onlineUnavailable
             }
         }
         trimCacheIfNeeded()
@@ -75,6 +100,8 @@ actor TranslationService {
 
     private func trimCacheIfNeeded() {
         if cache.count > 5000 { cache.removeAll(keepingCapacity: true) }
+        let now = Date().timeIntervalSince1970
+        onlineFailureUntil = onlineFailureUntil.filter { $0.value > now }
     }
 
     // MARK: - Apple 本地翻译

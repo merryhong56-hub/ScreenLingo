@@ -9,13 +9,14 @@ final class DisplayShot {
     let pointSize: CGSize
     let scale: CGFloat
     let image: CGImage
-    let pixels: PixelBuffer
+    /// 只有需要做 OCR 的帧才按需创建像素缓冲；静止屏幕不复制整屏 RGBA。
+    let pixels: PixelBuffer?
     let hash: UInt64
     let thumbnail: [UInt8]
     let menuBarInset: CGFloat
 
     init(displayID: CGDirectDisplayID, screenFrame: CGRect, image: CGImage,
-         pixels: PixelBuffer, hash: UInt64, thumbnail: [UInt8], menuBarInset: CGFloat) {
+         pixels: PixelBuffer? = nil, hash: UInt64, thumbnail: [UInt8], menuBarInset: CGFloat) {
         self.displayID = displayID
         self.screenFrame = screenFrame
         self.pointSize = screenFrame.size

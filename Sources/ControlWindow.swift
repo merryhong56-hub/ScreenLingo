@@ -10,22 +10,26 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
     private var sourcePopup: NSPopUpButton!
     private var targetPopup: NSPopUpButton!
     private var enginePopup: NSPopUpButton!
+    private var intervalPopup: NSPopUpButton!
     private var coverCheckbox: NSButton!
     private var filterModePopup: NSPopUpButton!
     private var excludeButton: NSButton!
     private var excludedLabel: NSTextField!
     private var keyboardLabel: NSTextField!
+    private var retryButton: NSButton!
 
     var onToggle: (() -> Void)?
     var onSource: ((AppLanguage) -> Void)?
     var onTarget: ((AppLanguage) -> Void)?
     var onEngine: ((EngineKind) -> Void)?
+    var onInterval: ((Double) -> Void)?
     var onCover: ((Bool) -> Void)?
     var onPermission: (() -> Void)?
     var onLanguagePack: (() -> Void)?
     var onExcludeApps: (() -> Void)?
     var onFilterMode: ((AppFilterMode) -> Void)?
     var onKeyboardProtection: (() -> Void)?
+    var onRetry: (() -> Void)?
 
     init(settings: Settings) {
         self.settings = settings
@@ -49,14 +53,25 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
         refresh(running: startButton?.title.hasPrefix("停止") == true)
     }
 
+    func showStatus(_ text: String, color: NSColor) {
+        guard startButton != nil else { return }
+        statusLabel.stringValue = text
+        statusLabel.textColor = color
+    }
+
     func refresh(running: Bool) {
         guard startButton != nil else { return }
         startButton.title = running ? "停止屏幕翻译" : "开始屏幕翻译"
         statusLabel.stringValue = running ? "正在实时翻译屏幕" : "已停止"
         statusLabel.textColor = running ? .systemGreen : .secondaryLabelColor
+        retryButton?.isHidden = !running
         sourcePopup?.selectItem(withTitle: settings.source.name)
         targetPopup?.selectItem(withTitle: settings.target.name)
         enginePopup?.selectItem(withTitle: settings.engine.name)
+        if let intervalPopup {
+            let index = Settings.intervalOptions.firstIndex(of: settings.interval) ?? 0
+            intervalPopup.selectItem(at: index)
+        }
         coverCheckbox?.state = settings.coverBackground ? .on : .off
         let selected = settings.selectedBundleIDs.count
         switch settings.appFilterMode {
@@ -73,13 +88,14 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
         let trusted = FocusProtector.isTrusted
         keyboardLabel?.stringValue = trusted ? "键盘输入保护：已启用" : "键盘输入保护：需要辅助功能权限"
         keyboardLabel?.textColor = trusted ? .systemGreen : .systemOrange
+        retryButton?.isHidden = !running
     }
 
     private func build() {
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 610),
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 660),
                             styleMask: [.titled, .closable],
                             backing: .buffered, defer: false)
-        panel.title = "屏幕翻译"
+        panel.title = "ScreenLingo · 屏幕翻译"
         panel.isReleasedWhenClosed = false
         panel.delegate = self
         panel.center()
@@ -100,11 +116,11 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
             stack.topAnchor.constraint(equalTo: content.topAnchor)
         ])
 
-        let title = NSTextField(labelWithString: "屏幕翻译")
+        let title = NSTextField(labelWithString: "ScreenLingo")
         title.font = .systemFont(ofSize: 22, weight: .semibold)
         stack.addArrangedSubview(title)
 
-        let subtitle = NSTextField(labelWithString: "实时截屏 · 译文原位覆盖 · 不挡鼠标键盘")
+        let subtitle = NSTextField(labelWithString: "屏幕翻译 · 实时截屏 · 译文原位覆盖")
         subtitle.font = .systemFont(ofSize: 12)
         subtitle.textColor = .secondaryLabelColor
         stack.addArrangedSubview(subtitle)
@@ -114,6 +130,11 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
         statusLabel.textColor = .secondaryLabelColor
         stack.addArrangedSubview(statusLabel)
 
+        retryButton = NSButton(title: "重试翻译", target: self, action: #selector(retry))
+        retryButton.bezelStyle = .rounded
+        retryButton.isHidden = true
+        stack.addArrangedSubview(retryButton)
+
         sourcePopup = makePopup(AppLanguage.sources.map { $0.name }, action: #selector(sourceChanged))
         targetPopup = makePopup(AppLanguage.targets.map { $0.name }, action: #selector(targetChanged))
         enginePopup = makePopup([EngineKind.local, EngineKind.online].map { $0.name }, action: #selector(engineChanged))
@@ -121,6 +142,10 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
         stack.addArrangedSubview(row("源语言", sourcePopup))
         stack.addArrangedSubview(row("目标语言", targetPopup))
         stack.addArrangedSubview(row("翻译引擎", enginePopup))
+
+        intervalPopup = makePopup(Settings.intervalOptions.map(Self.intervalTitle), action: #selector(intervalChanged))
+        intervalPopup.selectItem(at: 0)
+        stack.addArrangedSubview(row("刷新间隔", intervalPopup))
 
         coverCheckbox = NSButton(checkboxWithTitle: "用背景色盖住原文", target: self, action: #selector(coverChanged))
         coverCheckbox.font = .systemFont(ofSize: 13)
@@ -180,7 +205,10 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
         popup.addItems(withTitles: titles)
         popup.target = self
         popup.action = action
+        popup.bezelStyle = .rounded
+        popup.isBordered = true
         popup.widthAnchor.constraint(equalToConstant: 250).isActive = true
+        popup.heightAnchor.constraint(equalToConstant: 26).isActive = true
         return popup
     }
 
@@ -196,7 +224,19 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
         return row
     }
 
+    private static func intervalTitle(_ value: Double) -> String {
+        String(format: "%.1f 秒", value)
+    }
+
     @objc private func toggle() { onToggle?() }
+
+    @objc private func retry() { onRetry?() }
+
+    @objc private func intervalChanged() {
+        let index = intervalPopup.indexOfSelectedItem
+        guard Settings.intervalOptions.indices.contains(index) else { return }
+        onInterval?(Settings.intervalOptions[index])
+    }
 
     @objc private func sourceChanged() {
         let index = sourcePopup.indexOfSelectedItem

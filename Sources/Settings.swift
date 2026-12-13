@@ -161,6 +161,8 @@ final class Settings {
         static let onlineConsent = "onlineConsent"
         static let excludedApps = "excludedApps"
         static let selectedApps = "selectedApps"
+        static let excludedBundleIDs = "excludedBundleIDs"
+        static let includedBundleIDs = "includedBundleIDs"
         static let appFilterMode = "appFilterMode"
         static let keyboardProtectionPrompted = "keyboardProtectionPrompted"
     }
@@ -201,9 +203,8 @@ final class Settings {
 
     var interval: Double {
         get {
-            let value = defaults.double(forKey: Key.interval)
-            let resolved = value == 0 ? 0.6 : value
-            return min(3.0, max(0.1, resolved))
+            guard defaults.object(forKey: Key.interval) != nil else { return 0.6 }
+            return min(3.0, max(0.1, defaults.double(forKey: Key.interval)))
         }
         set { defaults.set(min(3.0, max(0.1, newValue)), forKey: Key.interval) }
     }
@@ -225,21 +226,41 @@ final class Settings {
         set { defaults.set(newValue.rawValue, forKey: Key.appFilterMode) }
     }
 
-    /// 勾选的软件（白名单/黑名单共用）。首次升级时从旧的 excludedApps 迁移。
+    /// 当前模式对应的软件列表。黑名单和白名单使用独立存储，切换模式不会把
+    /// “不翻译的 A/B”直接变成“只翻译的 A/B”。
     var selectedBundleIDs: [String] {
         get {
-            if let list = defaults.stringArray(forKey: Key.selectedApps) {
-                return list
+            let key = appFilterMode == .exclude ? Key.excludedBundleIDs : Key.includedBundleIDs
+            if let list = defaults.stringArray(forKey: key) { return list }
+            // 迁移旧版单一列表：只迁入黑名单；白名单未配置时保持为空，避免语义反转。
+            if appFilterMode == .exclude,
+               let legacy = defaults.stringArray(forKey: Key.selectedApps)
+                    ?? defaults.stringArray(forKey: Key.excludedApps) {
+                return legacy
             }
-            return defaults.stringArray(forKey: Key.excludedApps) ?? []
+            return []
         }
-        set { defaults.set(newValue, forKey: Key.selectedApps) }
+        set {
+            let key = appFilterMode == .exclude ? Key.excludedBundleIDs : Key.includedBundleIDs
+            defaults.set(newValue, forKey: key)
+        }
     }
 
     /// 判断某个应用是否应该翻译。未知应用按桌面/Finder 处理；
     /// 黑名单模式默认翻译，白名单模式默认不翻译。
+    private var selectionCache: (signature: String, set: Set<String>)?
+
+    private func selectedSet() -> Set<String> {
+        let ids = selectedBundleIDs
+        let signature = "\(appFilterMode.rawValue)|\(ids.joined(separator: "\u{1F}"))"
+        if let selectionCache, selectionCache.signature == signature { return selectionCache.set }
+        let set = Set(ids)
+        selectionCache = (signature, set)
+        return set
+    }
+
     func shouldTranslate(bundleID: String?) -> Bool {
-        let selected = Set(selectedBundleIDs)
+        let selected = selectedSet()
         let identifier = bundleID ?? ""
         switch appFilterMode {
         case .exclude:

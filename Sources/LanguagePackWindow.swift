@@ -60,18 +60,26 @@ struct LanguagePackView: View {
 @MainActor
 final class LanguagePackWindowController {
     private var window: NSWindow?
+    private var currentPair = ""
 
     func show(source: AppLanguage, target: AppLanguage) {
-        if let window {
+        let pair = "\(source.rawValue)|\(target.rawValue)"
+        if let window, currentPair == pair {
             window.level = .floating
-        window.makeKeyAndOrderFront(nil)
+            window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
         }
+        // 语言对发生变化时不能复用旧的 SwiftUI 视图：.translationTask 捕获的是
+        // 构建时的 source/target，复用会出现“准备旧语言包却提示已就绪”。
+        window?.close()
+        window = nil
+        currentPair = pair
         let actualSource = source == .auto ? .english : source
+        let displaySourceName = source == .auto ? "自动检测（先准备英语包）" : actualSource.name
         let view = LanguagePackView(sourceLocale: actualSource.locale,
                                     targetLocale: target.locale,
-                                    sourceName: actualSource.name,
+                                    sourceName: displaySourceName,
                                     targetName: target.name)
         let hosting = NSHostingView(rootView: view)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 300),

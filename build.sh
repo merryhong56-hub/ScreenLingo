@@ -2,7 +2,7 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
-APP="$DIR/屏幕翻译.app"
+APP="$DIR/ScreenLingo.app"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -11,7 +11,7 @@ echo "编译中…"
 swiftc -swift-version 5 -O -target arm64-apple-macos26.0 \
   -framework Cocoa -framework AppKit -framework Vision -framework ScreenCaptureKit \
   -framework Translation -framework NaturalLanguage -framework SwiftUI \
-  -framework ApplicationServices \
+  -framework ApplicationServices -framework Carbon \
   "$DIR"/Sources/*.swift \
   -o "$APP/Contents/MacOS/ScreenTranslator"
 

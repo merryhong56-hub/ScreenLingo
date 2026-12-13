@@ -66,8 +66,10 @@ final class ScreenScanner {
         let content = try await shareableContent()
 
         var shots: [DisplayShot] = []
+        var seenDisplayIDs = Set<CGDirectDisplayID>()
         for screen in NSScreen.screens {
             guard let displayID = screen.displayID else { continue }
+            guard seenDisplayIDs.insert(displayID).inserted else { continue }
             guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
                 continue
             }
@@ -86,7 +88,6 @@ final class ScreenScanner {
                 throw error
             }
             guard image.width > 0, image.height > 0 else { throw CaptureError.emptyImage }
-            guard let pixels = PixelBuffer(image: image) else { throw CaptureError.emptyImage }
             let (hash, thumbnail) = Self.fingerprint(of: image)
             STLog.log("display \(displayID) screen=\(screen.frame) display=\(display.width)x\(display.height) image=\(image.width)x\(image.height) hash=\(hash)")
             if STDump.enabled {
@@ -99,7 +100,7 @@ final class ScreenScanner {
             }
             let menuInset = max(0, min(60, screen.frame.maxY - screen.visibleFrame.maxY))
             shots.append(DisplayShot(displayID: displayID, screenFrame: screen.frame,
-                                     image: image, pixels: pixels, hash: hash, thumbnail: thumbnail,
+                                     image: image, hash: hash, thumbnail: thumbnail,
                                      menuBarInset: menuInset))
         }
         if shots.isEmpty { throw CaptureError.screenNotFound }

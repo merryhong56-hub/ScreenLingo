@@ -16,6 +16,8 @@ final class OverlayView: NSView {
     var protectedRects: [CGRect] = []
     /// 本次画面是滚动/切页/切标签等大幅变化；未匹配的旧译文立即移除，不让残影盖住新界面
     var fastRemoveOnNextIngest = false
+    /// 连续漏识别后多久开始淡出。按时间而不是扫描次数，避免 3 秒档残留 6 秒。
+    var removalDelay: TimeInterval = 0.5
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }
@@ -115,9 +117,8 @@ final class OverlayView: NSView {
             targetRect = currentRect
             targetFont = currentFont
             targetAlpha = 1
-            // 连续三次都没识别到才淡出，避免 OCR 偶发漏行造成闪烁；
-            // 0.1 秒扫描时约 0.3 秒，普通移动/轻微重排不会让译文闪没。
-            if missedScans >= 3 { beginRemoval(now: now) }
+            // 漏识别只记录起始时间；真正淡出由 step() 按经过时间判断，
+            // 这样刷新间隔从 0.1 秒改到 3 秒时不会把残留时间放大。
         }
 
         func beginRemoval(now: TimeInterval, fadeDuration: TimeInterval = 0.2) {
@@ -159,7 +160,7 @@ final class OverlayView: NSView {
 
     private var animatedBlocks: [AnimatedBlock] = []
     private var timer: Timer?
-    private let positionEpsilon: CGFloat = 1.4
+    private let positionEpsilon: CGFloat = 0.6
 
     deinit { timer?.invalidate() }
 
@@ -181,14 +182,19 @@ final class OverlayView: NSView {
 
     /// 焦点输入框出现或移动时，立刻移除压在它上面的旧译文；其他区域译文保留。
     func applyProtection(_ rects: [CGRect]) {
+        guard rects != protectedRects else { return }
         protectedRects = rects
         guard !rects.isEmpty else { return }
         let now = ProcessInfo.processInfo.systemUptime
+        var removed = false
         for block in animatedBlocks where !block.removing && isProtected(block.currentRect) {
             block.beginRemoval(now: now, fadeDuration: 0.10)
+            removed = true
         }
-        startTimer()
-        needsDisplay = true
+        if removed {
+            startTimer()
+            needsDisplay = true
+        }
     }
 
     private func isProtected(_ rect: CGRect) -> Bool {
@@ -270,7 +276,7 @@ final class OverlayView: NSView {
             if block.removing {
                 if block.currentAlpha > 0.01 { stillActive = true }
             } else if let missing = block.missingSince {
-                if block.missedScans >= 2 || now - missing > 2.0 {
+                if now - missing > max(0.22, min(0.9, removalDelay)) {
                     block.beginRemoval(now: now)
                 }
                 stillActive = true
@@ -309,12 +315,8 @@ final class OverlayView: NSView {
             attributes = makeAttributes(block: block, fontSize: fontSize, color: block.currentColor)
             measured = measure(text: block.text, attributes: attributes, width: block.currentRect.width + 1).size
         }
-        if measured.height > block.currentRect.height * 2.3 && fontSize > minSize {
-            fontSize = max(minSize, block.currentFont * 0.86)
-            attributes = makeAttributes(block: block, fontSize: fontSize, color: block.currentColor)
-            measured = measure(text: block.text, attributes: attributes, width: block.currentRect.width + 1).size
-        }
-
+        // 不再按高度强行截断。中文译文可能比原文长，截断会直接丢半句话；
+        // 允许译文在本行上下自然溢出，完整显示。
         let textHeight = max(block.currentRect.height, ceil(measured.height))
         let textRect = CGRect(x: block.currentRect.minX,
                               y: block.currentRect.midY - textHeight / 2,
@@ -337,11 +339,6 @@ final class OverlayView: NSView {
             path.fill()
         }
 
-        let clip = CGRect(x: textRect.minX - 1,
-                          y: textRect.minY - 1,
-                          width: textRect.width + 2,
-                          height: textRect.height + 2)
-        NSBezierPath(rect: clip).addClip()
         (block.text as NSString).draw(with: textRect,
                                       options: [.usesLineFragmentOrigin, .usesFontLeading],
                                       attributes: attributes)
@@ -368,17 +365,25 @@ final class OverlayView: NSView {
 final class OverlayManager {
     private var panels: [CGDirectDisplayID: OverlayPanel] = [:]
     private var views: [CGDirectDisplayID: OverlayView] = [:]
+    private var panelsHidden = false
     var coverBackground = true {
         didSet { views.values.forEach { $0.coverBackground = coverBackground; $0.needsDisplay = true } }
+    }
+    var removalDelay: TimeInterval = 0.5 {
+        didSet { views.values.forEach { $0.removalDelay = removalDelay } }
     }
     var onWindowsChanged: (() -> Void)?
 
     func apply(_ results: [ScreenResult]) {
         for result in results {
             let panel: OverlayPanel
+            var needsOrder = false
             if let existing = panels[result.displayID] {
                 panel = existing
-                if panel.frame != result.screenFrame { panel.setFrame(result.screenFrame, display: false) }
+                if panel.frame != result.screenFrame {
+                    panel.setFrame(result.screenFrame, display: false)
+                    needsOrder = true
+                }
             } else {
                 panel = OverlayPanel(contentRect: result.screenFrame,
                                      styleMask: [.borderless, .nonactivatingPanel],
@@ -395,16 +400,23 @@ final class OverlayManager {
                 let view = OverlayView(frame: CGRect(origin: .zero, size: result.screenFrame.size))
                 view.autoresizingMask = [.width, .height]
                 view.coverBackground = coverBackground
+                view.removalDelay = removalDelay
                 panel.contentView = view
                 panels[result.displayID] = panel
                 views[result.displayID] = view
+                needsOrder = true
                 onWindowsChanged?()
             }
             let view = views[result.displayID]
             view?.protectedRects = result.protectedRects
             view?.fastRemoveOnNextIngest = result.fastRemove
             view?.blocks = result.blocks
-            panel.orderFrontRegardless()
+            if needsOrder || panelsHidden {
+                panel.orderFrontRegardless()
+            }
+        }
+        if panelsHidden, !panels.isEmpty {
+            panelsHidden = false
         }
     }
 
@@ -421,10 +433,12 @@ final class OverlayManager {
     }
 
     func hideAll() {
+        panelsHidden = true
         for panel in panels.values { panel.orderOut(nil) }
     }
 
     func showAll() {
+        panelsHidden = false
         for panel in panels.values { panel.orderFrontRegardless() }
     }
 
@@ -432,6 +446,7 @@ final class OverlayManager {
         for panel in panels.values { panel.orderOut(nil); panel.close() }
         panels.removeAll()
         views.removeAll()
+        panelsHidden = false
         onWindowsChanged?()
     }
 

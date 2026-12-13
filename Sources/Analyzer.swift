@@ -29,12 +29,16 @@ final class TextAnalyzer {
         "download", "upload", "install", "update", "version", "release", "readme", "help",
         "apple", "safari", "finder", "chrome", "firefox", "github", "google", "doubao",
         "html", "http", "https", "url", "pdf", "api", "cpu", "gpu", "ram", "usb", "wifi", "macos",
-        "ai", "app", "apps", "pro", "max", "mini", "plus", "beta", "alpha", "free", "premium"
+        "ai", "app", "apps", "pro", "max", "mini", "plus", "beta", "alpha", "free", "premium",
+        "screenshot", "workspace", "gemini", "sidebar", "untitled", "ctrl", "cmd", "ssd", "hdmi",
+        "textedit", "sign", "in", "advanced", "changes", "before", "closing", "wi", "fi", "ghz",
+        "game", "over", "wifi", "paste", "privacy", "security", "settings"
     ]
 
     private static let knownAcronyms: Set<String> = [
         "ai", "ui", "ux", "pdf", "html", "http", "https", "url", "api", "cpu", "gpu", "ram",
-        "usb", "wifi", "ok", "id", "ip", "os", "pc", "tv", "app", "apps", "macos", "ios"
+        "usb", "wifi", "ok", "id", "ip", "os", "pc", "tv", "app", "apps", "macos", "ios",
+        "ssd", "hdmi", "ctrl", "cmd", "cpu", "gpu", "ram", "pdf", "api"
     ]
 
     /// 自动检测时 Vision 尝试的语种
@@ -60,6 +64,8 @@ final class TextAnalyzer {
             request.automaticallyDetectsLanguage = false
         }
 
+        // 像素缓冲只在真正要做 OCR 的帧创建，避免静止画面每 0.1 秒复制整屏 RGBA。
+        guard let pixels = shot.pixels ?? PixelBuffer(image: shot.image) else { return [] }
         let handler = VNImageRequestHandler(cgImage: shot.image, options: [:])
         do {
             try handler.perform([request])
@@ -78,6 +84,9 @@ final class TextAnalyzer {
             guard candidate.confidence >= 0.2 else { continue }
 
             let raw = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lineCount = max(1, raw.components(separatedBy: .newlines).filter {
+                !$0.trimmingCharacters(in: .whitespaces).isEmpty
+            }.count)
             let text = raw.replacingOccurrences(of: "\n", with: " ")
                 .replacingOccurrences(of: "  ", with: " ")
                 .trimmingCharacters(in: .whitespaces)
@@ -99,7 +108,10 @@ final class TextAnalyzer {
                                    y: pixelRect.minY / scale,
                                    width: pixelRect.width / scale,
                                    height: pixelRect.height / scale)
-            guard pointRect.height >= 6.5, pointRect.height <= 140 else { continue }
+            // Vision 有时把一整段多行文字放在同一个 observation 里，而 candidate.string
+            // 不一定包含换行符。按“行数”判断高度上限会误杀 5 行以上段落，导致整段只剩
+            // 第一行甚至完全不翻译。这里不再丢弃高框，改为在字号估算时按可见行高处理。
+            guard pointRect.height >= 6.5, pointRect.height <= 900 else { continue }
             guard pointRect.width >= 4 else { continue }
             // 跳过菜单栏区域，避免覆盖系统菜单文字
             if shot.menuBarInset > 0, pointRect.minY < shot.menuBarInset - 1 { continue }
@@ -108,8 +120,9 @@ final class TextAnalyzer {
             guard !clamped.isNull, clamped.width > 3, clamped.height > 3 else { continue }
             // 找到这一点最上层的窗口；如果属于“不翻译的软件”就跳过
             let center = CGPoint(x: clamped.midX, y: clamped.midY)
-            // 用户正在输入的输入框/文本区不翻译，保留原文和光标
-            if protectedRects.contains(where: { $0.contains(center) }) { continue }
+            // 用户正在输入的输入框/文本区不翻译，保留原文和光标。
+            // 用矩形相交而不是只判断中心点，避免长输入行/光标附近的半行仍被覆盖。
+            if protectedRects.contains(where: { $0.intersects(clamped) }) { continue }
             if let topRegion = windowRegions.first(where: { $0.rect.contains(center) }),
                topRegion.isExcluded { continue }
 
@@ -129,10 +142,11 @@ final class TextAnalyzer {
             }
             guard let sourceCode = detected else { continue }
 
-            let colors = sampleColors(pixels: shot.pixels, pixelRect: pixelRect)
+            let colors = sampleColors(pixels: pixels, pixelRect: pixelRect)
             let fontSize = estimateFontSize(text: text,
                                             boxWidth: pointRect.width,
-                                            boxHeight: pointRect.height)
+                                            boxHeight: pointRect.height,
+                                            lineCount: lineCount)
 
             lines.append(RecognizedLine(rect: clamped,
                                         text: text,
@@ -144,31 +158,73 @@ final class TextAnalyzer {
                                         confidence: candidate.confidence))
         }
 
-        // 去掉几乎重叠的重复识别（同一行被拆成多个框时保留较长的）
-        lines.sort { $0.rect.minY < $1.rect.minY }
-        return lines
+        // 去掉几乎重叠的重复识别：Vision 常把同一行同时识别成整行和短语，
+        // 两个框都画出来会叠两层译文。保留文字更长、置信度更高的一个。
+        var deduped: [RecognizedLine] = []
+        for line in lines.sorted(by: { $0.rect.minY < $1.rect.minY }) {
+            if let index = deduped.firstIndex(where: { Self.iou($0.rect, line.rect) > 0.60 }) {
+                let old = deduped[index]
+                let oldScore = Double(old.text.count) + Double(old.confidence) * 20
+                let newScore = Double(line.text.count) + Double(line.confidence) * 20
+                if newScore > oldScore { deduped[index] = line }
+            } else {
+                deduped.append(line)
+            }
+        }
+        return deduped.sorted { $0.rect.minY < $1.rect.minY }
+    }
+
+    private static func iou(_ a: CGRect, _ b: CGRect) -> CGFloat {
+        let inter = a.intersection(b)
+        guard !inter.isNull else { return 0 }
+        let area = inter.width * inter.height
+        let union = a.width * a.height + b.width * b.height - area
+        return union > 0 ? area / union : 0
     }
 
     /// 用文字实际宽度反推字号：原文字号 ≈ 识别框宽度对应的系统字体字号
-    private func estimateFontSize(text: String, boxWidth: CGFloat, boxHeight: CGFloat) -> CGFloat {
+    private func estimateFontSize(text: String, boxWidth: CGFloat, boxHeight: CGFloat,
+                                  lineCount: Int) -> CGFloat {
+        // Vision 的段落 observation 可能没有换行符；高度明显超过单行时按约 18pt 行高
+        // 反推视觉行数，避免把整段文字当成一行、算出巨大字号后被覆盖层缩到看不清。
+        var effectiveLines = max(1, lineCount)
+        if lineCount == 1, boxHeight > 48 {
+            effectiveLines = max(1, Int((boxHeight / 18.0).rounded()))
+        }
+        let lines = CGFloat(effectiveLines)
+        let heightPerLine = boxHeight / lines
         let referenceSize: CGFloat = 20
         let font = NSFont.systemFont(ofSize: referenceSize)
         let width = (text as NSString).size(withAttributes: [.font: font]).width
-        guard width > 0.5 else { return min(96, max(7, boxHeight * 0.95)) }
+        guard width > 0.5 else { return min(96, max(7, heightPerLine * 0.95)) }
         var size = referenceSize * boxWidth / width * 0.97
-        // 用高度做约束，避免异常框导致字号离谱
-        size = max(size, boxHeight * 0.70)
-        size = min(size, boxHeight * 1.02)
+        // 多行 observation 的 boxHeight 是整段高度，不能当成一行字号；先按行高约束。
+        if effectiveLines > 1 {
+            size = min(size, heightPerLine * 1.05)
+            size = max(size, heightPerLine * 0.62)
+        } else {
+            size = max(size, boxHeight * 0.70)
+            size = min(size, boxHeight * 1.02)
+        }
         return min(96, max(7, size))
     }
 
     private func shouldTranslate(_ text: String, source: AppLanguage, target: AppLanguage) -> Bool {
         let hasCJK = containsCJK(text)
-        if hasCJK && (source == .english || source == .auto) { return false }
+        if hasCJK {
+            // 显式英语源：含中日韩文字的 OCR 行通常不是英文，跳过。
+            if source == .english { return false }
+            // 自动检测：CJK 行是合法源文（中/日/韩）。是否翻译由后续 detectLanguage
+            // 与目标语是否相同决定，不能在这里按目标语言“一刀切”丢弃。
+            if source == .auto || source.isCJK {
+                // CJK 没有拉丁字母，不能走下面的“拉丁占比”检查；直接交给语种检测。
+                return true
+            }
+        }
 
-        // 只接受“像正常英文”的文本。英文 OCR 面对中文界面时会把笔画误识别成
-        // 拉丁字母碎片（如 “MINFI ES”），这些伪英文即使能翻译也会把中文界面盖乱。
-        if source == .english || source == .auto {
+        // 只对非 CJK 的拉丁文本做“像正常英文”的过滤。英文 OCR 面对中文界面时
+        // 会把笔画误识别成拉丁字母碎片（如 “MINFI ES”），这些伪英文不能盖中文界面。
+        if source == .english || (source == .auto && !hasCJK) {
             guard looksLikeClearEnglish(text) else { return false }
         }
 
@@ -178,9 +234,12 @@ final class TextAnalyzer {
         let strongMath = CharacterSet(charactersIn: "∠⊙△√∫∑∏∞πθαβγ≤≥≠±→←↔∪∩∈∉⊂⊃°×÷")
         if text.unicodeScalars.contains(where: { strongMath.contains($0) }) { return false }
 
-        let mathScalars = CharacterSet(charactersIn: "=+−-×÷*/^√∫∑∏∠△⊙≤≥≠∞′″±∓∂∇⇒→←↔∈∉⊂⊃∪∩")
+        // 连字符、斜杠、星号在普通界面里很常见（Wi-Fi、Copy/Paste、A/B），
+        // 不能单独据此判定为公式；等号和强数学符号仍直接排除。
+        let mathScalars = CharacterSet(charactersIn: "=+×÷^√∫∑∏∠△⊙≤≥≠∞′″±∓∂∇⇒→←↔∈∉⊂⊃∪∩")
         let mathCount = text.unicodeScalars.filter { mathScalars.contains($0) }.count
-        if mathCount >= 2 { return false }
+        let visibleCount = text.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) }.count
+        if mathCount >= 2 && Double(mathCount) / Double(max(visibleCount, 1)) > 0.25 { return false }
 
         let latin = text.unicodeScalars.filter { scalar in
             (65...90).contains(scalar.value) || (97...122).contains(scalar.value)
@@ -201,17 +260,22 @@ final class TextAnalyzer {
     /// 判断 OCR 文本是否像正常英文：必须有可识别的英文单词，且不能有明显伪英文碎片。
     /// 这是“只翻译特征明显的英文”的第二道闸门，主要拦截中文界面的英文 OCR 误识别。
     private func looksLikeClearEnglish(_ text: String) -> Bool {
-        // 任何非 ASCII 的字母（例如带音标的拉丁字母、希腊字母）都不算清晰英文
+        // 任何非 ASCII 的字母（带音标的拉丁字母、希腊字母等）都不算清晰英文。
         for scalar in text.unicodeScalars {
-            if CharacterSet.letters.contains(scalar), !(65...90).contains(scalar.value), !(97...122).contains(scalar.value) {
+            if CharacterSet.letters.contains(scalar),
+               !(65...90).contains(scalar.value), !(97...122).contains(scalar.value) {
                 return false
             }
         }
 
         let rawWords = text.split { !$0.isLetter && !$0.isNumber }
         guard !rawWords.isEmpty else { return false }
-        var recognized = 0
         var total = 0
+        var known = 0
+        var plausible = 0
+        var suspicious = 0
+        var singleWord: String?
+
         for raw in rawWords {
             let original = String(raw)
             let word = original.lowercased()
@@ -219,83 +283,62 @@ final class TextAnalyzer {
             total += 1
             if word.allSatisfy({ $0.isNumber }) { continue }
 
-            let isCommon = Self.commonEnglishWords.contains(word)
-
-            // 全大写碎片：只有已知缩写才放行，避免 “AI QUE”“MINFI ES” 这类误识别
-            if original.count >= 2, original == original.uppercased(),
-               !isCommon, !Self.knownAcronyms.contains(word) {
-                return false
-            }
-            // 中间带大写的混合大小写（HUi/AutoSi）通常也是 OCR 碎片；
-            // 已知软件名（GitHub/TextEdit/iPhone）和常见词除外
-            if original.count >= 3, original.dropFirst().contains(where: { $0.isUppercase }),
-               !isCommon, !Self.commonEnglishWords.contains(word) {
-                return false
-            }
-
-            if isCommon || Self.englishWords.contains(word) {
-                recognized += 1
+            if Self.commonEnglishWords.contains(word)
+                || Self.englishWords.contains(word)
+                || Self.knownAcronyms.contains(word) {
+                known += 1
                 continue
             }
-            // 允许常见词形变化：复数、过去式、进行时、副词
-            if word.count >= 2 {
-                let stem = String(word.dropLast())
-                if Self.englishWords.contains(stem) {
-                    recognized += 1
-                    continue
-                }
+
+            let hasVowel = word.unicodeScalars.contains { "aeiouy".unicodeScalars.contains($0) }
+            let allCaps = original.count >= 2 && original == original.uppercased()
+            let mixedCase = original.count >= 3 && original.dropFirst().contains { $0.isUppercase }
+
+            // 明显碎片：两三个字母的全大写、长度短的异常大小写、没有元音的字母串。
+            if allCaps && original.count <= 3 {
+                suspicious += 1
+                continue
             }
-            if word.count >= 3 {
-                let stem = String(word.dropLast(2))
-                if Self.englishWords.contains(stem) {
-                    recognized += 1
-                    continue
-                }
+            if mixedCase && original.count < 6 {
+                suspicious += 1
+                continue
             }
-            if word.count >= 4 {
-                let stem = String(word.dropLast(3))
-                if Self.englishWords.contains(stem) {
-                    recognized += 1
-                    continue
-                }
-                if word.hasSuffix("ies") {
-                    let plural = String(word.dropLast(3)) + "y"
-                    if Self.englishWords.contains(plural) {
-                        recognized += 1
-                        continue
-                    }
-                }
+            if !hasVowel && original.count >= 3 {
+                suspicious += 1
+                continue
             }
-            if word.count >= 5, word.hasSuffix("ing") {
-                let base = String(word.dropLast(3))
-                if Self.englishWords.contains(base) || Self.englishWords.contains(base + "e") {
-                    recognized += 1
-                    continue
-                }
+            if original.count >= 4, hasVowel {
+                plausible += 1
+                if total == 1 { singleWord = original }
+                continue
             }
-            if word.count >= 4, word.hasSuffix("ed") {
-                let base = String(word.dropLast(2))
-                if Self.englishWords.contains(base) || Self.englishWords.contains(base + "e") {
-                    recognized += 1
-                    continue
-                }
-            }
-            if word.count >= 4, word.hasSuffix("ly") {
-                let base = String(word.dropLast(2))
-                if Self.englishWords.contains(base) {
-                    recognized += 1
-                    continue
-                }
-            }
+            suspicious += 1
+            if total == 1 { singleWord = original }
+        }
+
+        guard total > 0 else { return false }
+        // 单个短词/全大写碎片通常是角标、图标或 OCR 噪声；Screenshot/Gemini 这类
+        // 5 个字母以上的正常单词仍允许翻译。
+        if total == 1 {
+            if known == 1 { return true }
+            if let singleWord, singleWord.count >= 5,
+               singleWord != singleWord.uppercased(),
+               plausible == 1, suspicious == 0 { return true }
             return false
         }
-        // 只有一个词时，四字母以下的生僻词多半是图标/角标碎片；常见 UI 单词除外。
-        if total == 1, let single = rawWords.first(where: { $0.count > 1 }) {
-            let lower = String(single).lowercased()
-            if !Self.commonEnglishWords.contains(lower), lower.count < 5 { return false }
+
+        // 含有明显碎片时，仅当已知/合理词占绝对多数且没有多个碎片才放行。
+        if suspicious > 0, suspicious >= total || known + plausible < total - 1 {
+            return false
         }
-        // 所有单词都必须是已知英文/已知缩写；短字母碎片会在上面被拒绝。
-        return total > 0 && recognized == total
+        // 正常英文句子/界面文本：所有词都是已知词，或绝大多数是合理长度、
+        // 有元音的专有名词/产品名。
+        if known + plausible >= total { return true }
+        // 允许 1 个 OCR 噪声词（如把 It 识别成 lt、把 Ctrl 识别成 CtrI），
+        // 否则正常句子里只要有一个词不在词典就整行不翻。
+        if known + plausible >= total - 1 { return true }
+        if known >= 1, suspicious == 0, total >= 2 { return true }
+        return false
     }
 
     private func isTechnicalToken(_ text: String) -> Bool {
