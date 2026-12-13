@@ -32,6 +32,14 @@ actor TranslationService {
 
     // MARK: - 语言包状态
 
+    /// 语言包安装完成/用户点重试时清掉失败状态与在线负缓存，下次扫描会重新尝试。
+    func resetFailures() {
+        failedPairs.removeAll()
+        onlineFailureUntil.removeAll()
+        localSessions.removeAll()
+        lastOnlineRequestAt = 0
+    }
+
     func installedStatus(from: String, to: String) async -> Bool {
         let availability = LanguageAvailability()
         let status = await availability.status(from: Locale.Language(identifier: from),

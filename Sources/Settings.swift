@@ -226,6 +226,28 @@ final class Settings {
         set { defaults.set(newValue.rawValue, forKey: Key.appFilterMode) }
     }
 
+    /// 新安装的默认黑名单：代码/终端/设计/密码管理类应用默认不翻译。
+    /// 用户一旦在设置里保存过列表，就以用户列表为准（空列表也尊重）。
+    static let defaultExcludedBundleIDs: [String] = [
+        "com.apple.dt.Xcode",
+        "com.apple.Terminal",
+        "com.googlecode.iterm2",
+        "dev.warp.Warp-Stable",
+        "com.microsoft.VSCode",
+        "com.sublimetext.4",
+        "com.google.android.studio",
+        "com.jetbrains.intellij",
+        "com.jetbrains.pycharm",
+        "com.jetbrains.CLion",
+        "com.jetbrains.goland",
+        "com.jetbrains.WebStorm",
+        "com.adobe.Photoshop",
+        "com.1password.1password",
+        "com.agilebits.onepassword7",
+        "com.bitwarden.desktop",
+        "com.apple.KeychainAccess"
+    ]
+
     /// 当前模式对应的软件列表。黑名单和白名单使用独立存储，切换模式不会把
     /// “不翻译的 A/B”直接变成“只翻译的 A/B”。
     var selectedBundleIDs: [String] {
@@ -238,7 +260,7 @@ final class Settings {
                     ?? defaults.stringArray(forKey: Key.excludedApps) {
                 return legacy
             }
-            return []
+            return appFilterMode == .exclude ? Self.defaultExcludedBundleIDs : []
         }
         set {
             let key = appFilterMode == .exclude ? Key.excludedBundleIDs : Key.includedBundleIDs

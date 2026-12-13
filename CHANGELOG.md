@@ -1,3 +1,28 @@
+## 1.3.1 — 2026-12-13
+
+### 稳定性修复（对应只读审查 P0）
+
+- **重试真正生效**：`TranslationService.resetFailures()` 已接入“重试翻译”和语言包准备成功回调；重试会同时清空 `failedPairs`、`onlineFailureUntil`、本地会话和节流时间，离线/在线失败不再需要退出 App。
+- **扫描并发**：`busy` 只在 generation 未变化时复位；stop/切屏/切应用会取消旧 `Task` 并递增 generation，旧任务不会把新任务的 `busy` 清掉。`ScreenScanner` 改为 actor，`cachedContent`/`filters` 的读写串行化。
+- **锁屏暂停**：`sessionDidResign` 停止定时器、取消扫描、停止截屏并清空覆盖层；`sessionDidBecomeActive` 清零退避、重建定时器并立即扫描。`scanOnce` 也增加 `sessionInactive` 守卫。
+- **公式过滤**：`containsMathSymbols` 提前到 CJK 分支之前，自动检测/中文源下的 `面积=长×宽`、`∠ABC`、`∑` 不再被送翻译并覆盖。
+- **长译文溢出**：按相邻块上下边界计算可用高度，字号最低缩到 55%；仍放不下用省略号截断，底板同步收在可用区域内，不再盖住邻行原文。
+- **淡出保留**：`ingest` 把 `removing` 块 append 到下一轮，0.1–0.5 秒档不再截断淡出。
+
+### P1 修复
+
+- 运行中修改刷新间隔时同步更新 `overlay.removalDelay`。
+- “准备翻译语言包”不再静默把引擎改成 local；准备成功后回调清除失败记录和翻译缓存；自动检测会提示只先准备英语包，其他语言需在系统设置下载。
+- 路径/代码标识符过滤：绝对路径、`~/`、Windows 路径、`::`/`->`、带下划线/点号/括号的单 token、PascalCase 标识符不再翻译。
+- 新增默认排除应用：Xcode、Terminal、iTerm、Warp、VS Code、Sublime Text、Android Studio、JetBrains IDE、Photoshop、1Password、Bitwarden、钥匙串访问。
+- 延迟创建 `PixelBuffer` 到第一次文字颜色采样之前；没有可翻译行时不再复制整屏 RGBA。
+- AX 超时从 0.2 秒降到 0.08 秒，焦点保护结果缓存 0.5 秒。
+- 技术说明/README 与实现对齐；README 移除内嵌英文全文，改为中文/英文两份互链；补回隐私章节；zip 改用 `ditto --sequesterRsrc`，不再带 `__MACOSX`。
+
+### 版本
+
+- 1.3.1 / build 7。安装包 `ScreenLingo-1.3.1.zip`。
+
 # Changelog
 
 ## 1.3.0 — 2026-12-13

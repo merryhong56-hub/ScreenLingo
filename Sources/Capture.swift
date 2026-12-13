@@ -24,7 +24,7 @@ enum CaptureError: LocalizedError {
     }
 }
 
-final class ScreenScanner {
+actor ScreenScanner {
     private var cachedContent: SCShareableContent?
     private var cachedAt = Date.distantPast
     private var filters: [CGDirectDisplayID: SCContentFilter] = [:]

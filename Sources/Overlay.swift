@@ -244,7 +244,12 @@ final class OverlayView: NSView {
         }
 
         for leftover in animatedBlocks where !used.contains(ObjectIdentifier(leftover)) {
-            if leftover.removing { continue }
+            if leftover.removing {
+                // 正在淡出的块也要保留到下一轮，否则下一次 ingest 会把它直接丢掉，
+                // 0.1–0.5 秒档的淡出会被截断成“闪一下”。
+                next.append(leftover)
+                continue
+            }
             if fast || isProtected(leftover.currentRect) {
                 // 画面已经切走，或旧译文正好压在输入框上：立即淡出，不再等连续两次漏识别
                 leftover.beginRemoval(now: now, fadeDuration: 0.10)
@@ -285,7 +290,9 @@ final class OverlayView: NSView {
             }
         }
         animatedBlocks.removeAll { $0.removing && $0.currentAlpha <= 0.01 }
-        needsDisplay = true
+        if stillActive {
+            needsDisplay = true
+        }
         if !stillActive {
             timer?.invalidate()
             timer = nil
@@ -305,21 +312,28 @@ final class OverlayView: NSView {
     }
 
     private func draw(_ block: AnimatedBlock) {
+        let vertical = verticalBounds(for: block)
+        let maxHeight = max(block.currentRect.height, vertical.bottom - vertical.top)
         var fontSize = block.currentFont
         var attributes = makeAttributes(block: block, fontSize: fontSize, color: block.currentColor)
         var measured = measure(text: block.text, attributes: attributes, width: block.currentRect.width + 1).size
 
-        let minSize = block.currentFont * 0.8
-        while measured.width > block.currentRect.width + 3 && fontSize > minSize {
-            fontSize -= 0.5
+        // 先缩字号（最多到原字号的 55%），宽度或高度放不下都继续缩；
+        // 不允许译文无边界地向上下邻行溢出。
+        let minSize = block.currentFont * 0.55
+        while (measured.width > block.currentRect.width + 3 || measured.height > maxHeight + 0.5)
+                && fontSize > minSize {
+            fontSize = max(minSize, fontSize - 0.5)
             attributes = makeAttributes(block: block, fontSize: fontSize, color: block.currentColor)
             measured = measure(text: block.text, attributes: attributes, width: block.currentRect.width + 1).size
         }
-        // 不再按高度强行截断。中文译文可能比原文长，截断会直接丢半句话；
-        // 允许译文在本行上下自然溢出，完整显示。
-        let textHeight = max(block.currentRect.height, ceil(measured.height))
+
+        let truncated = measured.height > maxHeight + 0.5 || measured.width > block.currentRect.width + 3
+        let textHeight = min(max(block.currentRect.height, ceil(measured.height)), maxHeight)
+        let desiredY = block.currentRect.midY - textHeight / 2
+        let y = min(max(desiredY, vertical.top), max(vertical.top, vertical.bottom - textHeight))
         let textRect = CGRect(x: block.currentRect.minX,
-                              y: block.currentRect.midY - textHeight / 2,
+                              y: y,
                               width: block.currentRect.width + 1,
                               height: textHeight)
 
@@ -339,17 +353,43 @@ final class OverlayView: NSView {
             path.fill()
         }
 
+        let drawAttributes = makeAttributes(block: block, fontSize: fontSize,
+                                            color: block.currentColor, truncating: truncated)
         (block.text as NSString).draw(with: textRect,
                                       options: [.usesLineFragmentOrigin, .usesFontLeading],
-                                      attributes: attributes)
+                                      attributes: drawAttributes)
         context.restoreGState()
     }
 
-    private func makeAttributes(block: AnimatedBlock, fontSize: CGFloat, color: NSColor) -> [NSAttributedString.Key: Any] {
+    /// 当前块上下最近的相邻块边界；用于限制译文行高，避免中文译文盖住邻行原文。
+    private func verticalBounds(for block: AnimatedBlock) -> (top: CGFloat, bottom: CGFloat) {
+        let midY = block.currentRect.midY
+        var top: CGFloat = 0
+        var bottom = bounds.height
+        let xRange = block.currentRect
+        for other in animatedBlocks
+        where other !== block && other.currentAlpha > 0.01 && !other.removing {
+            let rect = other.currentRect
+            guard rect.maxX > xRange.minX && rect.minX < xRange.maxX else { continue }
+            if rect.maxY <= midY {
+                top = max(top, rect.maxY + 1)
+            } else if rect.minY >= midY {
+                bottom = min(bottom, rect.minY - 1)
+            }
+        }
+        return (top, bottom)
+    }
+
+    private func makeAttributes(block: AnimatedBlock, fontSize: CGFloat, color: NSColor,
+                                truncating: Bool = false) -> [NSAttributedString.Key: Any] {
         let font = NSFont.systemFont(ofSize: fontSize, weight: block.bold ? .medium : .regular)
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .left
-        paragraph.lineBreakMode = block.text.contains(" ") ? .byWordWrapping : .byCharWrapping
+        if truncating {
+            paragraph.lineBreakMode = .byTruncatingTail
+        } else {
+            paragraph.lineBreakMode = block.text.contains(" ") ? .byWordWrapping : .byCharWrapping
+        }
         paragraph.lineSpacing = 0
         return [.font: font, .foregroundColor: color, .paragraphStyle: paragraph]
     }

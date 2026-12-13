@@ -64,8 +64,8 @@ final class TextAnalyzer {
             request.automaticallyDetectsLanguage = false
         }
 
-        // 像素缓冲只在真正要做 OCR 的帧创建，避免静止画面每 0.1 秒复制整屏 RGBA。
-        guard let pixels = shot.pixels ?? PixelBuffer(image: shot.image) else { return [] }
+        // 像素缓冲延迟到第一次需要采样文字颜色时再创建；没有可翻译行时不复制整屏 RGBA。
+        var colorPixels = shot.pixels
         let handler = VNImageRequestHandler(cgImage: shot.image, options: [:])
         do {
             try handler.perform([request])
@@ -145,6 +145,10 @@ final class TextAnalyzer {
             }
             guard let sourceCode = detected else { continue }
 
+            if colorPixels == nil {
+                colorPixels = PixelBuffer(image: shot.image)
+            }
+            guard let pixels = colorPixels else { continue }
             let colors = sampleColors(pixels: pixels, pixelRect: pixelRect)
             let fontSize = estimateFontSize(text: text,
                                             boxWidth: pointRect.width,
@@ -213,6 +217,10 @@ final class TextAnalyzer {
     }
 
     private func shouldTranslate(_ text: String, source: AppLanguage, target: AppLanguage) -> Bool {
+        // 公式/数学符号必须优先于 CJK 放行判断：自动检测模式下，中文界面里的
+        // “面积=长×宽”“∠ABC”“∑”不能被当成普通 CJK 文本送翻译并覆盖。
+        if containsMathSymbols(text) { return false }
+
         let hasCJK = containsCJK(text)
         if hasCJK {
             // 显式英语源：含中日韩文字的 OCR 行通常不是英文，跳过。
@@ -231,19 +239,6 @@ final class TextAnalyzer {
             guard looksLikeClearEnglish(text) else { return false }
         }
 
-        // 含等号基本就是公式
-        if text.contains("=") { return false }
-
-        let strongMath = CharacterSet(charactersIn: "∠⊙△√∫∑∏∞πθαβγ≤≥≠±→←↔∪∩∈∉⊂⊃°×÷")
-        if text.unicodeScalars.contains(where: { strongMath.contains($0) }) { return false }
-
-        // 连字符、斜杠、星号在普通界面里很常见（Wi-Fi、Copy/Paste、A/B），
-        // 不能单独据此判定为公式；等号和强数学符号仍直接排除。
-        let mathScalars = CharacterSet(charactersIn: "=+×÷^√∫∑∏∠△⊙≤≥≠∞′″±∓∂∇⇒→←↔∈∉⊂⊃∪∩")
-        let mathCount = text.unicodeScalars.filter { mathScalars.contains($0) }.count
-        let visibleCount = text.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) }.count
-        if mathCount >= 2 && Double(mathCount) / Double(max(visibleCount, 1)) > 0.25 { return false }
-
         let latin = text.unicodeScalars.filter { scalar in
             (65...90).contains(scalar.value) || (97...122).contains(scalar.value)
         }.count
@@ -258,6 +253,20 @@ final class TextAnalyzer {
         let hasTwoWords = words.filter { $0.count >= 2 }.count >= 2
         let tinyUI = ["yes", "no", "ok", "on", "off"].contains(text.trimmingCharacters(in: .whitespaces).lowercased())
         return hasLongWord || hasTwoWords || tinyUI
+    }
+
+    /// 含等号或明显数学符号的文本不翻译；放在 CJK 分支之前，保证中文公式也被拦截。
+    private func containsMathSymbols(_ text: String) -> Bool {
+        if text.contains("=") { return true }
+        let strongMath = CharacterSet(charactersIn: "∠⊙△√∫∑∏∞πθαβγ≤≥≠±→←↔∪∩∈∉⊂⊃°×÷")
+        if text.unicodeScalars.contains(where: { strongMath.contains($0) }) { return true }
+        // 连字符、斜杠、星号在普通界面里很常见（Wi-Fi、Copy/Paste、A/B），
+        // 不能单独据此判定为公式；但两个以上 +/×/÷/^ 等符号密度较高时仍按公式处理。
+        let mathScalars = CharacterSet(charactersIn: "=+×÷^√∫∑∏∠△⊙≤≥≠∞′″±∓∂∇⇒→←↔∈∉⊂⊃∪∩")
+        let mathCount = text.unicodeScalars.filter { mathScalars.contains($0) }.count
+        let visibleCount = text.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) }.count
+        if mathCount >= 2 && Double(mathCount) / Double(max(visibleCount, 1)) > 0.25 { return true }
+        return false
     }
 
     /// 判断 OCR 文本是否像正常英文。
@@ -331,7 +340,43 @@ final class TextAnalyzer {
         if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("www.") {
             return true
         }
+        // 绝对路径、Windows 路径、URL 片段、单个代码标识符不在 UI 翻译范围内。
+        if trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") ||
+            trimmed.hasPrefix("C:\\") || trimmed.hasPrefix("\\") {
+            return true
+        }
+        if trimmed.contains("::") || trimmed.contains("->") { return true }
+        // 无空格的单个 token：包含路径分隔符、下划线、点号或函数括号，明显是代码/路径。
+        if !trimmed.contains(where: { $0.isWhitespace }),
+           trimmed.count >= 4,
+           trimmed.range(of: #"[._/\\()]"#, options: .regularExpression) != nil {
+            return true
+        }
+        // PascalCase/camelCase 代码标识符（如 SCContentFilter、VNRecognizeTextRequest）。
+        if isCodeIdentifier(trimmed) { return true }
+        // 英文句子里夹着两个以上代码标识符（“SCContentFilter and VNRecognizeTextRequest”）
+        // 也按技术行处理，避免整行被当成正常英文送翻译。
+        let words = trimmed.split(whereSeparator: { $0.isWhitespace })
+        if words.count >= 2 {
+            let codeWords = words.filter { isCodeIdentifier(String($0)) }.count
+            if codeWords >= 2 && Double(codeWords) / Double(words.count) >= 0.5 {
+                return true
+            }
+        }
         return false
+    }
+
+    private func isCodeIdentifier(_ raw: String) -> Bool {
+        let token = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty, !token.contains(where: { $0.isWhitespace }) else { return false }
+        if token.contains("_") || token.contains("/") || token.contains("\\") ||
+            token.contains(".") || token.contains("(") || token.contains(")") ||
+            token.contains("::") || token.contains("->") {
+            return true
+        }
+        return token.count >= 8 &&
+            token.range(of: #"^[A-Z][A-Za-z0-9]*[A-Z][A-Za-z0-9]*$"#,
+                        options: .regularExpression) != nil
     }
 
     private func detectLanguage(_ text: String) -> String? {

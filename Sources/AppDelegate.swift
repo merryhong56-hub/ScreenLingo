@@ -23,6 +23,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var busy = false
     private var generation = 0
     private var timer: Timer?
+    private var scanTask: Task<Void, Never>?
+    private var sessionInactive = false
     private var screenStates: [CGDirectDisplayID: (hash: UInt64, blocks: [OverlayBlock], thumbnail: [UInt8])] = [:]
     private var permissionAlertShown = false
     private var translationCache: [String: String] = [:]
@@ -47,7 +49,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         control.onRetry = { [weak self] in self?.retryTranslation() }
         overlay.coverBackground = settings.coverBackground
         overlay.onWindowsChanged = { [weak self] in
-            self?.scanner.invalidate()
+            self?.invalidateScanner()
         }
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
                                                name: NSApplication.didChangeScreenParametersNotification,
@@ -146,8 +148,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func applyInterval(_ interval: Double) {
         guard interval != settings.interval else { return }
         settings.interval = interval
-        if running { startTimer() }
+        updateRemovalDelay()
+        if running, !sessionInactive { startTimer() }
         control.refreshSettings()
+    }
+
+    private func updateRemovalDelay() {
+        overlay.removalDelay = max(0.22, min(0.9, settings.interval * 1.5))
     }
 
     private func applyCover(_ cover: Bool) {
@@ -360,18 +367,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func retryTranslation() {
         translationCache.removeAll()
-        if running {
-            restartIfRunning()
-        } else {
-            Task { await beginScanning() }
+        Task { @MainActor in
+            await translator.resetFailures()
+            if self.running {
+                self.restartIfRunning()
+            } else {
+                await self.beginScanning()
+            }
         }
     }
 
     @objc private func openLanguageWindow() {
-        if settings.engine != .local {
-            settings.engine = .local
+        // 不静默修改引擎；准备语言包只是辅助操作，用户取消不应改变当前翻译引擎。
+        languageWindow.show(source: settings.source, target: settings.target) { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                await self.translator.resetFailures()
+                self.translationCache.removeAll()
+            }
         }
-        languageWindow.show(source: settings.source, target: settings.target)
     }
 
     @objc private func openPrivacySettings() {
@@ -412,6 +426,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 任何应用被激活都先撤掉旧译文；包括切回本应用控制窗时，
         // 否则上一界面的译文会继续压在控制窗口/新界面上。
         generation += 1
+        cancelCurrentScan()
         overlay.clear()
         screenStates.removeAll()
         lastFrontWindowID = nil
@@ -420,19 +435,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func systemDidWake() {
         guard running else { return }
-        scanner.invalidate()
+        sessionInactive = false
+        captureBackoffUntil = 0
+        generation += 1
+        cancelCurrentScan()
+        invalidateScanner()
         screenStates.removeAll()
         scanOnce()
     }
 
     @objc private func sessionDidResign() {
+        guard running, !sessionInactive else { return }
+        STLog.log("session resigned: pause scanning")
+        sessionInactive = true
+        generation += 1
+        scanTask?.cancel()
+        scanTask = nil
+        busy = false
+        timer?.invalidate()
+        timer = nil
         overlay.hideAll()
+        screenStates.removeAll()
+        control.showStatus("锁屏/会话非活动，翻译已暂停", color: .systemOrange)
     }
 
     @objc private func sessionDidBecomeActive() {
-        guard running else { return }
+        guard running, sessionInactive else { return }
+        STLog.log("session active: resume scanning")
+        sessionInactive = false
+        captureBackoffUntil = 0
+        captureFailures = 0
+        generation += 1
+        cancelCurrentScan()
         overlay.showAll()
-        scanner.invalidate()
+        invalidateScanner()
+        screenStates.removeAll()
+        startTimer()
         scanOnce()
     }
 
@@ -443,8 +481,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func screensChanged() {
         guard running else { return }
         overlay.removeAll()
+        generation += 1
+        cancelCurrentScan()
         screenStates.removeAll()
-        scanner.invalidate()
+        invalidateScanner()
         scanOnce()
     }
 
@@ -497,11 +537,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         STLog.log("startScanning, interval=\(settings.interval)")
         generation += 1
         running = true
-        overlay.removalDelay = max(0.22, min(0.9, settings.interval * 1.5))
+        sessionInactive = false
+        scanTask?.cancel()
+        scanTask = nil
+        busy = false
+        updateRemovalDelay()
         screenStates.removeAll()
         control.refresh(running: true)
         overlay.removeAll()
-        scanner.invalidate()
+        invalidateScanner()
         if !FocusProtector.isTrusted, !settings.keyboardProtectionPrompted {
             settings.keyboardProtectionPrompted = true
             presentAccessibilityPrompt()
@@ -515,6 +559,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         STLog.log("stopScanning gen=\(generation)")
         generation += 1
         running = false
+        sessionInactive = false
+        scanTask?.cancel()
+        scanTask = nil
         timer?.invalidate()
         timer = nil
         busy = false
@@ -531,6 +578,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard running else { return }
         stopScanning(clearOverlay: true)
         Task { await beginScanning() }
+    }
+
+    private func invalidateScanner() {
+        Task { await scanner.invalidate() }
+    }
+
+    /// 让正在进行的扫描作废，但保留 running 状态；下一次 scanOnce 可以立即开始。
+    private func cancelCurrentScan() {
+        scanTask?.cancel()
+        scanTask = nil
+        busy = false
     }
 
     private func startTimer() {
@@ -689,7 +747,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func scanOnce() {
-        guard running, !busy else { return }
+        guard running, !busy, !sessionInactive else { return }
         // 系统密码框/钥匙串等安全输入状态下，不读取、不覆盖屏幕，避免泄露或遮挡。
         if IsSecureEventInputEnabled() {
             overlay.hideAll()
@@ -725,18 +783,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         busy = true
         let currentGeneration = generation
+        let task = Task { @MainActor in
+            defer {
+                // 只有仍属于本次扫描时才复位 busy。stop/切屏/切应用会把 generation
+                // 递增并 cancel 旧任务；旧任务不能把新任务的 busy 清掉，否则会出现
+                // 两次 captureAll 并发。
+                if self.generation == currentGeneration {
+                    self.busy = false
+                    self.scanTask = nil
+                }
+            }
         let source = settings.source
         let target = settings.target
         let engine = settings.engine
         let cover = settings.coverBackground
         let statesSnapshot = screenStates
-
-        Task { @MainActor in
-            defer {
-                DispatchQueue.main.async { [weak self] in
-                    self?.busy = false
-                }
-            }
 
             let shots: [DisplayShot]
             do {
@@ -766,7 +827,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 for id in self.screenStates.keys where !activeIDs.contains(id) {
                     self.overlay.remove(displayID: id)
                     self.screenStates[id] = nil
-                    self.scanner.invalidate()
+                    self.invalidateScanner()
                 }
             }
 
@@ -911,6 +972,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
         }
+        scanTask = task
     }
 
     /// 大幅画面变化：滚动、翻页、切标签、拖动窗口等。用于立即撤掉旧译文，避免残影。
@@ -1034,7 +1096,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settings.selectedBundleIDs = boxes.compactMap { box -> String? in
             box.state == .on ? apps[safe: box.tag]?.0 : nil
         }
-        scanner.invalidate()
+        invalidateScanner()
         translationCache.removeAll()
         if running { restartIfRunning() }
         control.refreshSettings()
@@ -1043,7 +1105,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func applyFilterMode(_ mode: AppFilterMode) {
         guard mode != settings.appFilterMode else { return }
         settings.appFilterMode = mode
-        scanner.invalidate()
+        invalidateScanner()
         translationCache.removeAll()
         if running { restartIfRunning() }
         control.refreshSettings()

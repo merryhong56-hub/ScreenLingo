@@ -7,6 +7,7 @@ struct LanguagePackView: View {
     let targetLocale: Locale.Language
     let sourceName: String
     let targetName: String
+    let onReady: (() -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -37,6 +38,7 @@ struct LanguagePackView: View {
             do {
                 try await session.prepareTranslation()
                 DispatchQueue.main.async {
+                    onReady?()
                     NSApp.windows.first(where: { $0.title == "准备翻译语言包" })?.close()
                     let alert = NSAlert()
                     alert.messageText = "语言包已就绪"
@@ -62,7 +64,7 @@ final class LanguagePackWindowController {
     private var window: NSWindow?
     private var currentPair = ""
 
-    func show(source: AppLanguage, target: AppLanguage) {
+    func show(source: AppLanguage, target: AppLanguage, onReady: (() -> Void)? = nil) {
         let pair = "\(source.rawValue)|\(target.rawValue)"
         if let window, currentPair == pair {
             window.level = .floating
@@ -76,11 +78,14 @@ final class LanguagePackWindowController {
         window = nil
         currentPair = pair
         let actualSource = source == .auto ? .english : source
-        let displaySourceName = source == .auto ? "自动检测（先准备英语包）" : actualSource.name
+        let displaySourceName = source == .auto
+            ? "自动检测（先准备英语包；日/韩/法等其他语言需在系统设置下载）"
+            : actualSource.name
         let view = LanguagePackView(sourceLocale: actualSource.locale,
                                     targetLocale: target.locale,
                                     sourceName: displaySourceName,
-                                    targetName: target.name)
+                                    targetName: target.name,
+                                    onReady: onReady)
         let hosting = NSHostingView(rootView: view)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 300),
                               styleMask: [.titled, .closable],

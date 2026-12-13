@@ -1,3 +1,28 @@
+## 1.3.1 — 2026-12-13
+
+### Stability fixes (review P0)
+
+- **Retry now works**: `TranslationService.resetFailures()` is wired into Retry and the language-pack success callback. It clears `failedPairs`, `onlineFailureUntil`, local sessions and the throttle timestamp, so offline/online failures no longer require quitting the app.
+- **Scan concurrency**: `busy` is cleared only when the generation is unchanged; stop/scene/app changes cancel the old `Task` and bump generation, so a stale task cannot clear the new task's `busy`. `ScreenScanner` is now an actor, serializing `cachedContent`/`filters`.
+- **Lock pause**: `sessionDidResign` stops the timer, cancels scanning and clears overlays; `sessionDidBecomeActive` resets backoff, restarts the timer and scans immediately. `scanOnce` also checks `sessionInactive`.
+- **Math filtering**: `containsMathSymbols` now runs before the CJK branch, so auto/Chinese-source formulas such as `面积=长×宽`, `∠ABC`, `∑` are not translated and painted over.
+- **Long translations**: height is limited by neighbouring blocks, font shrinks to 55%, and overflow is truncated with an ellipsis; the background patch stays inside the available gap, so adjacent source lines are no longer covered.
+- **Fade-out retention**: `ingest` appends `removing` blocks to the next frame, so 0.1–0.5 s intervals no longer cut fades short.
+
+### P1
+
+- Refresh-interval changes now update `overlay.removalDelay`.
+- “Prepare language pack” no longer silently switches the engine to local; success resets failures/cache; auto-detect explains that only the English pack is prepared first.
+- Path/code-identifier filtering covers absolute paths, `~/`, Windows paths, `::`/`->`, single tokens with underscores/dots/parentheses, and PascalCase identifiers.
+- Default exclusions: Xcode, Terminal, iTerm, Warp, VS Code, Sublime Text, Android Studio, JetBrains IDEs, Photoshop, 1Password, Bitwarden, Keychain Access.
+- `PixelBuffer` is created lazily before the first colour sample; frames with no translatable lines no longer copy a full-screen RGBA buffer.
+- AX timeout reduced to 0.08 s and focus protection cached for 0.5 s.
+- Docs aligned with implementation; README English body removed and replaced with two linked files; privacy section restored; zip packaging uses `ditto --sequesterRsrc` to avoid `__MACOSX`.
+
+### Version
+
+- 1.3.1 / build 7. Package: `ScreenLingo-1.3.1.zip`.
+
 # Changelog
 
 ## 1.3.0 — 2026-12-13
