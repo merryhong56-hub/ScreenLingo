@@ -68,7 +68,8 @@ final class TextAnalyzer {
 
     func analyzeFull(shot: DisplayShot, source: AppLanguage, target: AppLanguage,
                      windowRegions: [WindowRegion] = [],
-                     protectedRects: [CGRect] = []) -> AnalyzerOutput {
+                     protectedRects: [CGRect] = [],
+                     mergeParagraphs: Bool = true) -> AnalyzerOutput {
         var lines: [RecognizedLine] = []
 
         let request = VNRecognizeTextRequest()
@@ -245,8 +246,59 @@ final class TextAnalyzer {
                 deduped.append(line)
             }
         }
-        return AnalyzerOutput(lines: deduped.sorted { $0.rect.minY < $1.rect.minY },
+        let merged = mergeParagraphs ? Self.mergeParagraphLines(deduped) : deduped
+        return AnalyzerOutput(lines: merged.sorted { $0.rect.minY < $1.rect.minY },
                               allTextRects: allTextRects)
+    }
+
+    /// 保守的段落合并：只把同栏、同字号、垂直间距很小的单行拼成一个块。
+    /// Vision 通常会把整段作为一个 observation；这里主要收拾它只返回单行的
+    /// 情况，让翻译器看到完整句子，而不是逐行翻译造成断句。
+    private static func mergeParagraphLines(_ lines: [RecognizedLine]) -> [RecognizedLine] {
+        let sorted = lines.sorted { $0.rect.minY < $1.rect.minY }
+        var groups: [[RecognizedLine]] = []
+        for line in sorted {
+            guard !line.text.contains("\n"), line.text.count >= 2, line.text.count <= 300 else {
+                groups.append([line])
+                continue
+            }
+            if var last = groups.last, let previous = last.last,
+               canMerge(previous, line) {
+                last.append(line)
+                groups[groups.count - 1] = last
+            } else {
+                groups.append([line])
+            }
+        }
+        return groups.map { group in
+            guard group.count > 1 else { return group[0] }
+            let first = group[0]
+            let rect = group.reduce(first.rect) { $0.union($1.rect) }
+            let text = group.map(\.text).joined(separator: "\n")
+            let confidence = group.map(\.confidence).min() ?? first.confidence
+            return RecognizedLine(rect: rect, text: text, sourceCode: first.sourceCode,
+                                  backgroundColor: first.backgroundColor,
+                                  textColor: first.textColor,
+                                  fontSize: first.fontSize,
+                                  bold: group.allSatisfy { $0.bold },
+                                  confidence: confidence)
+        }
+    }
+
+    private static func canMerge(_ previous: RecognizedLine, _ next: RecognizedLine) -> Bool {
+        guard previous.sourceCode == next.sourceCode else { return false }
+        guard previous.text.count + next.text.count <= 600 else { return false }
+        guard abs(previous.fontSize - next.fontSize) <= 1.5 else { return false }
+        let overlap = horizontalOverlap(previous.rect, next.rect)
+        let minWidth = min(previous.rect.width, next.rect.width)
+        guard minWidth > 0, overlap / minWidth >= 0.55 else { return false }
+        let gap = next.rect.minY - previous.rect.maxY
+        let maxGap = max(4, min(previous.rect.height, next.rect.height) * 0.35)
+        return gap >= -1.5 && gap <= maxGap
+    }
+
+    private static func horizontalOverlap(_ a: CGRect, _ b: CGRect) -> CGFloat {
+        max(0, min(a.maxX, b.maxX) - max(a.minX, b.minX))
     }
 
     private static func dedupeTextRects(_ rects: [CGRect]) -> [CGRect] {

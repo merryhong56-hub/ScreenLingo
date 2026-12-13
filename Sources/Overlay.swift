@@ -318,7 +318,9 @@ final class OverlayView: NSView {
         // 以“单行高度”而不是整个多行段落高度作为几何基准。Vision 对多行段落返回的
         // boundingBox 可能包含多行；拿整块高度当 2.5 倍上限会放大译文、压住邻行。
         let lineHeight = estimatedLineHeight(for: block)
-        let hardCap = lineHeight * 2.5
+        // 多行段落的源框本身就是布局高度；硬上限不能沿用单行的 2.5 倍，
+        // 否则三行英文只能拿到两行半高度，中文稍长就会溢出并露出原文。
+        let hardCap = max(lineHeight * 2.5, block.currentRect.height)
         let gap = max(0, vertical.bottom - vertical.top)
         let maxHeight = min(gap, hardCap)
         guard maxHeight >= 6 else { return }
@@ -350,13 +352,16 @@ final class OverlayView: NSView {
         context.setAlpha(block.currentAlpha)
 
         if coverBackground {
-            let patch = CGRect(x: textRect.minX - 1.5,
-                               y: textRect.minY - 1.0,
-                               width: textRect.width + 3.0,
-                               height: textRect.height + 2.0)
+            // 背景必须覆盖“源文字矩形 ∪ 译文矩形”。只按译文高度画白块时，
+            // 中文比英文短或行数不一致，源英文会从右侧、上下边缘露出来。
+            let covered = block.currentRect.union(textRect)
+            let patch = CGRect(x: covered.minX - 1.5,
+                               y: covered.minY - 1.0,
+                               width: covered.width + 3.0,
+                               height: covered.height + 2.0)
             let path = NSBezierPath(roundedRect: patch,
-                                    xRadius: min(3.0, textRect.height / 4),
-                                    yRadius: min(3.0, textRect.height / 4))
+                                    xRadius: min(3.0, patch.height / 4),
+                                    yRadius: min(3.0, patch.height / 4))
             block.currentBackground.setFill()
             path.fill()
         }

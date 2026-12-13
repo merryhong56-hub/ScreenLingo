@@ -13,7 +13,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let overlay = OverlayManager()
     private let languageWindow = LanguagePackWindowController()
     private let focusProtector = FocusProtector()
+    private let stabilityGate = TextStabilityGate()
     private lazy var control = ControlWindowController(settings: settings)
+    private lazy var localAISettingsWindow = LocalAISettingsWindowController(settings: settings)
     private var lastFrontWindowID: CGWindowID?
     private var lastActiveBundleID: String?
 
@@ -38,6 +40,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var permissionAlertShown = false
     private var translationCache: [String: String] = [:]
     private let translationMemory = TranslationMemoryStore()
+    private var recentContext: [String: [TranslationContextItem]] = [:]
+    private var stabilityFollowups: [CGDirectDisplayID: Int] = [:]
     private var captureFailures = 0
     private var captureBackoffUntil: TimeInterval = 0
 
@@ -58,6 +62,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         control.onFilterMode = { [weak self] mode in self?.applyFilterMode(mode) }
         control.onKeyboardProtection = { [weak self] in self?.openAccessibilitySettings() }
         control.onRetry = { [weak self] in self?.retryTranslation() }
+        control.onStability = { [weak self] enabled in
+            self?.settings.stabilityGateEnabled = enabled
+            self?.stabilityGate.resetAll()
+            self?.stabilityFollowups.removeAll()
+        }
+        control.onParagraph = { [weak self] enabled in
+            self?.settings.paragraphMergeEnabled = enabled
+            self?.restartIfRunning()
+        }
+        control.onLocalAISettings = { [weak self] in self?.localAISettingsWindow.show() }
+        localAISettingsWindow.onSave = { [weak self] _ in
+            self?.restartIfRunning()
+            self?.control.refreshSettings()
+        }
         overlay.coverBackground = settings.coverBackground
         overlay.onWindowsChanged = { [weak self] in
             self?.invalidateScanner()
@@ -232,7 +250,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let engineItem = NSMenuItem(title: "翻译引擎", action: nil, keyEquivalent: "")
         let engineMenu = NSMenu()
-        for engine in [EngineKind.local, EngineKind.online] {
+        for engine in EngineKind.allCases {
             let item = NSMenuItem(title: engine.name, action: #selector(selectEngine(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = engine.rawValue
@@ -751,9 +769,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         control.showStatus("正在启动屏幕翻译…", color: .systemGreen)
         overlay.removeAll()
         invalidateScanner()
-        if !FocusProtector.isTrusted, !settings.keyboardProtectionPrompted {
+        // 键盘输入保护是可选增强，不能因为辅助功能未授权就阻塞屏幕翻译。
+        // 权限只在用户主动点菜单“键盘输入保护…”时请求。
+        if !FocusProtector.isTrusted {
             settings.keyboardProtectionPrompted = true
-            presentAccessibilityPrompt()
         }
         startTimer()
         updateStatusIcon()
@@ -780,6 +799,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         timer = nil
         busy = false
         screenStates.removeAll()
+        stabilityGate.resetAll()
+        stabilityFollowups.removeAll()
         if clearOverlay {
             overlay.hideAll()
             overlay.removeAll()
@@ -1017,6 +1038,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             STLog.log("active app changed \(last) -> \(activeBundle ?? "nil"), clearing overlay")
             overlay.clear()
             screenStates.removeAll()
+            stabilityGate.resetAll()
+            stabilityFollowups.removeAll()
             lastFrontWindowID = nil
         }
         lastActiveBundleID = activeBundle
@@ -1032,6 +1055,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             STLog.log("front window changed \(previous) -> \(frontID), clearing overlay")
             overlay.clear()
             screenStates.removeAll()
+            stabilityGate.resetAll()
+            stabilityFollowups.removeAll()
         }
         lastFrontWindowID = frontID
 
@@ -1051,6 +1076,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let target = settings.target
         let engine = settings.engine
         let cover = settings.coverBackground
+        let mergeParagraphs = settings.paragraphMergeEnabled
+        let stabilityEnabled = settings.stabilityGateEnabled
+        let localAIConfig = engine == .localAI ? settings.localAIConfig : nil
         let statesSnapshot = screenStates
 
             let shots: [DisplayShot]
@@ -1147,15 +1175,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         let output = analyzer.analyzeFull(
                             shot: shot, source: source, target: target,
                             windowRegions: windowRegionsByDisplay[shot.displayID] ?? [],
-                            protectedRects: protectedByDisplay[shot.displayID] ?? [])
+                            protectedRects: protectedByDisplay[shot.displayID] ?? [],
+                            mergeParagraphs: mergeParagraphs)
                         return (shot, output)
                     }
                 }
             }
             self.analysisTask = analysis
-            let analyzed = await analysis.value
+            let analyzedRaw = await analysis.value
             if self.generation == currentGeneration { self.analysisTask = nil }
             guard !Task.isCancelled, self.generation == currentGeneration, !self.isPaused else { return }
+
+            // 两帧稳定闸门：第一帧只记候选，第二帧文本/位置一致才放行。
+            // 这样滚动中的半行和动画对白不会被立即送去翻译。
+            var analyzed = analyzedRaw
+            var pendingStability: [CGDirectDisplayID: Bool] = [:]
+            if stabilityEnabled {
+                analyzed = analyzedRaw.map { item in
+                    let shot = item.0
+                    let output = item.1
+                    let gated = stabilityGate.filter(output.lines, displayID: shot.displayID)
+                    if gated.pending { pendingStability[shot.displayID] = true }
+                    return (shot, AnalyzerOutput(lines: gated.lines, allTextRects: output.allTextRects))
+                }
+                STLog.log("stability gate pending=\(pendingStability.keys)")
+            } else {
+                stabilityGate.resetAll()
+            }
+
+            let engineTag = engine == .localAI
+                ? "localAI|\(localAIConfig?.cacheSignature ?? "")"
+                : engine.rawValue
 
             // 汇总需要翻译的文本；常见界面用语直接用固定译法
             var translations: [String: String] = [:]
@@ -1169,7 +1219,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     }
                     // 保留大小写和句末标点：Hello. / Hello! / HELLO 不应共享同一条译文。
                     let stableText = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let persistentKey = "\(engine.rawValue)|\(target.code)|\(line.sourceCode)|\(stableText)"
+                    let persistentKey = "\(engineTag)|\(target.code)|\(line.sourceCode)|\(stableText)"
                     if let cached = translationCache[persistentKey] {
                         translations[cacheKey] = cached
                         continue
@@ -1190,9 +1240,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 for (key, value) in result {
                     translations["\(sourceCode)|\(key)"] = value
                     let stable = key.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let memoryKey = "\(engine.rawValue)|\(target.code)|\(sourceCode)|\(stable)"
+                    let memoryKey = "\(engineTag)|\(target.code)|\(sourceCode)|\(stable)"
                     translationCache[memoryKey] = value
                     translationMemory.set(value, forKey: memoryKey)
+                }
+                if settings.engine == .localAI, settings.localAIContextEnabled {
+                    var items = recentContext[sourceCode] ?? []
+                    for (source, translated) in result {
+                        if let index = items.firstIndex(where: { $0.source == source }) {
+                            items[index] = TranslationContextItem(source: source, translation: translated)
+                        } else {
+                            items.append(TranslationContextItem(source: source, translation: translated))
+                        }
+                    }
+                    recentContext[sourceCode] = Array(items.suffix(8))
                 }
                 translationMemory.flushAsync()
             }
@@ -1200,8 +1261,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             for (sourceCode, texts) in textGroups {
                 guard !Task.isCancelled, self.generation == currentGeneration, !self.isPaused else { return }
                 do {
+                    let context = (engine == .localAI && settings.localAIContextEnabled)
+                        ? (recentContext[sourceCode] ?? [])
+                        : []
                     let result = try await translator.translate(texts: texts, from: sourceCode,
-                                                                 to: target.code, mode: engine)
+                                                                 to: target.code, mode: engine,
+                                                                 localAIConfig: localAIConfig,
+                                                                 context: context)
                     guard !Task.isCancelled, self.generation == currentGeneration, !self.isPaused else { return }
                     store(result, sourceCode: sourceCode)
                 } catch {
@@ -1217,7 +1283,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         guard !Task.isCancelled, self.generation == currentGeneration, !self.isPaused else { return }
                         do {
                             let result = try await translator.translate(texts: [text], from: sourceCode,
-                                                                         to: target.code, mode: engine)
+                                                                         to: target.code, mode: engine,
+                                                                         localAIConfig: localAIConfig,
+                                                                         context: recentContext[sourceCode] ?? [])
                             guard !Task.isCancelled, self.generation == currentGeneration, !self.isPaused else { return }
                             store(result, sourceCode: sourceCode)
                         } catch {
@@ -1282,8 +1350,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.overlay.apply(results)
                 for result in results {
                     let thumbnail = changedThumbnails[result.displayID] ?? []
-                    self.screenStates[result.displayID] = (result.hash, result.blocks, thumbnail,
-                                                           protectionSignatureByDisplay[result.displayID] ?? 0)
+                    let protection = protectionSignatureByDisplay[result.displayID] ?? 0
+                    if pendingStability[result.displayID] == true {
+                        // 第一帧只记候选：把 hash 置 0，确保下一轮仍会 OCR 并确认稳定。
+                        // 最多补一次，避免动画文字让 0.1 秒档无限重复识别。
+                        let attempts = (self.stabilityFollowups[result.displayID] ?? 0) + 1
+                        self.stabilityFollowups[result.displayID] = attempts
+                        let hash: UInt64 = attempts <= 1 ? 0 : result.hash
+                        self.screenStates[result.displayID] = (hash, result.blocks, thumbnail, protection)
+                    } else {
+                        self.stabilityFollowups[result.displayID] = 0
+                        self.screenStates[result.displayID] = (result.hash, result.blocks, thumbnail, protection)
+                    }
                 }
                 if partialFailures.isEmpty {
                     self.control.showStatus("正在实时翻译屏幕", color: .systemGreen)

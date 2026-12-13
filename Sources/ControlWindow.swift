@@ -12,6 +12,9 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
     private var enginePopup: NSPopUpButton!
     private var intervalPopup: NSPopUpButton!
     private var coverCheckbox: NSButton!
+    private var stabilityCheckbox: NSButton!
+    private var paragraphCheckbox: NSButton!
+    private var localAIButton: NSButton!
     private var filterModePopup: NSPopUpButton!
     private var excludeButton: NSButton!
     private var excludedLabel: NSTextField!
@@ -28,6 +31,9 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
     var onEngine: ((EngineKind) -> Void)?
     var onInterval: ((Double) -> Void)?
     var onCover: ((Bool) -> Void)?
+    var onStability: ((Bool) -> Void)?
+    var onParagraph: ((Bool) -> Void)?
+    var onLocalAISettings: (() -> Void)?
     var onPermission: (() -> Void)?
     var onLanguagePack: (() -> Void)?
     var onExcludeApps: (() -> Void)?
@@ -99,6 +105,9 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
             intervalPopup.selectItem(at: index)
         }
         coverCheckbox?.state = settings.coverBackground ? .on : .off
+        stabilityCheckbox?.state = settings.stabilityGateEnabled ? .on : .off
+        paragraphCheckbox?.state = settings.paragraphMergeEnabled ? .on : .off
+        localAIButton?.isEnabled = settings.engine == .localAI
         let selected = settings.selectedBundleIDs.count
         switch settings.appFilterMode {
         case .exclude:
@@ -112,12 +121,12 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
         }
         filterModePopup?.selectItem(withTitle: settings.appFilterMode.name)
         let trusted = FocusProtector.isTrusted
-        keyboardLabel?.stringValue = trusted ? "键盘输入保护：已启用" : "键盘输入保护：需要辅助功能权限"
+        keyboardLabel?.stringValue = trusted ? "键盘输入保护：已启用" : "键盘输入保护（可选）：需辅助功能权限"
         keyboardLabel?.textColor = trusted ? .systemGreen : .systemOrange
     }
 
     private func build() {
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 660),
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 748),
                             styleMask: [.titled, .closable],
                             backing: .buffered, defer: false)
         panel.title = "ScreenLingo · 屏幕翻译"
@@ -162,11 +171,15 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
 
         sourcePopup = makePopup(AppLanguage.sources.map { $0.name }, action: #selector(sourceChanged))
         targetPopup = makePopup(AppLanguage.targets.map { $0.name }, action: #selector(targetChanged))
-        enginePopup = makePopup([EngineKind.local, EngineKind.online].map { $0.name }, action: #selector(engineChanged))
+        enginePopup = makePopup(EngineKind.allCases.map { $0.name }, action: #selector(engineChanged))
 
         stack.addArrangedSubview(row("源语言", sourcePopup))
         stack.addArrangedSubview(row("目标语言", targetPopup))
         stack.addArrangedSubview(row("翻译引擎", enginePopup))
+
+        localAIButton = NSButton(title: "本地 AI 设置…", target: self, action: #selector(openLocalAISettings))
+        localAIButton.bezelStyle = .rounded
+        stack.addArrangedSubview(localAIButton)
 
         intervalPopup = makePopup(Settings.intervalOptions.map(Self.intervalTitle), action: #selector(intervalChanged))
         intervalPopup.selectItem(at: 0)
@@ -175,6 +188,14 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
         coverCheckbox = NSButton(checkboxWithTitle: "用背景色盖住原文", target: self, action: #selector(coverChanged))
         coverCheckbox.font = .systemFont(ofSize: 13)
         stack.addArrangedSubview(coverCheckbox)
+
+        stabilityCheckbox = NSButton(checkboxWithTitle: "两帧稳定后再翻译（减少滚动闪烁）", target: self, action: #selector(stabilityChanged))
+        stabilityCheckbox.font = .systemFont(ofSize: 13)
+        stack.addArrangedSubview(stabilityCheckbox)
+
+        paragraphCheckbox = NSButton(checkboxWithTitle: "合并同一段落的短行（更连贯）", target: self, action: #selector(paragraphChanged))
+        paragraphCheckbox.font = .systemFont(ofSize: 13)
+        stack.addArrangedSubview(paragraphCheckbox)
 
         let buttons = NSStackView()
         buttons.orientation = .horizontal
@@ -211,7 +232,7 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
         keyboardButton.bezelStyle = .rounded
         stack.addArrangedSubview(keyboardButton)
 
-        keyboardLabel = NSTextField(labelWithString: "键盘输入保护：需要辅助功能权限")
+        keyboardLabel = NSTextField(labelWithString: "键盘输入保护（可选）：需辅助功能权限")
         keyboardLabel.font = .systemFont(ofSize: 11)
         keyboardLabel.textColor = .systemOrange
         stack.addArrangedSubview(keyboardLabel)
@@ -276,10 +297,18 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
     }
 
     @objc private func engineChanged() {
-        onEngine?(enginePopup.indexOfSelectedItem == 1 ? .online : .local)
+        let index = enginePopup.indexOfSelectedItem
+        guard EngineKind.allCases.indices.contains(index) else { return }
+        onEngine?(EngineKind.allCases[index])
     }
 
     @objc private func coverChanged() { onCover?(coverCheckbox.state == .on) }
+
+    @objc private func stabilityChanged() { onStability?(stabilityCheckbox.state == .on) }
+
+    @objc private func paragraphChanged() { onParagraph?(paragraphCheckbox.state == .on) }
+
+    @objc private func openLocalAISettings() { onLocalAISettings?() }
 
     @objc private func openPermission() { onPermission?() }
 

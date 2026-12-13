@@ -106,13 +106,15 @@ enum AppLanguage: String, CaseIterable {
     }
 }
 
-enum EngineKind: String {
+enum EngineKind: String, CaseIterable {
     case local
+    case localAI
     case online
 
     var name: String {
         switch self {
         case .local: return "本地翻译（Apple，离线）"
+        case .localAI: return "本地 AI（OpenAI 兼容）"
         case .online: return "在线翻译（MyMemory）"
         }
     }
@@ -120,9 +122,60 @@ enum EngineKind: String {
     var shortName: String {
         switch self {
         case .local: return "本地"
+        case .localAI: return "本地 AI"
         case .online: return "在线"
         }
     }
+}
+
+/// 本地 AI 引擎配置。默认指向 Bionic / LM Studio 的 OpenAI 兼容服务。
+struct LocalAIConfig: Equatable {
+    var endpoint: String
+    var model: String
+    var apiKey: String
+    var temperature: Double
+    var maxTokens: Int
+
+    static let defaultEndpoint = "http://127.0.0.1:1235/v1"
+    static let defaultModel = "qwen2.5-1.5b-instruct"
+
+    static var defaultValue: LocalAIConfig {
+        LocalAIConfig(endpoint: defaultEndpoint,
+                      model: defaultModel,
+                      apiKey: "",
+                      temperature: 0.1,
+                      maxTokens: 800)
+    }
+
+    /// 端点规范化：允许用户只填 http://host:port 或 .../v1。
+    var chatCompletionsURL: URL? {
+        var base = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty else { return nil }
+        if base.hasSuffix("/") { base.removeLast() }
+        if base.hasSuffix("/chat/completions") {
+            return URL(string: base)
+        }
+        if base.hasSuffix("/v1") {
+            return URL(string: base + "/chat/completions")
+        }
+        return URL(string: base + "/v1/chat/completions")
+    }
+
+    var modelsURL: URL? {
+        var base = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty else { return nil }
+        if base.hasSuffix("/") { base.removeLast() }
+        if base.hasSuffix("/v1") {
+            return URL(string: base + "/models")
+        }
+        if base.contains("/v1/") {
+            guard let range = base.range(of: "/v1/") else { return nil }
+            return URL(string: String(base[..<range.upperBound]) + "models")
+        }
+        return URL(string: base + "/v1/models")
+    }
+
+    var cacheSignature: String { "\(endpoint)|\(model)" }
 }
 
 /// 软件列表的两种筛选方式：黑名单（不翻译勾选的应用）或白名单（只翻译勾选的应用）。
@@ -165,6 +218,14 @@ final class Settings {
         static let includedBundleIDs = "includedBundleIDs"
         static let appFilterMode = "appFilterMode"
         static let keyboardProtectionPrompted = "keyboardProtectionPrompted"
+        static let stabilityGate = "stabilityGateEnabled"
+        static let paragraphMerge = "paragraphMergeEnabled"
+        static let localAIEndpoint = "localAIEndpoint"
+        static let localAIModel = "localAIModel"
+        static let localAIAPIKey = "localAIAPIKey"
+        static let localAITemperature = "localAITemperature"
+        static let localAIMaxTokens = "localAIMaxTokens"
+        static let localAIContext = "localAIContextEnabled"
         static let filterDefaultsVersion = "filterDefaultsVersion"
         static let filterDefaultsInitialized = "filterDefaultsInitialized"
     }
@@ -218,6 +279,77 @@ final class Settings {
     var keyboardProtectionPrompted: Bool {
         get { defaults.bool(forKey: Key.keyboardProtectionPrompted) }
         set { defaults.set(newValue, forKey: Key.keyboardProtectionPrompted) }
+    }
+
+    /// 两帧稳定确认：默认开启。关闭后恢复“识别到就立刻翻译”的旧行为。
+    var stabilityGateEnabled: Bool {
+        get {
+            if defaults.object(forKey: Key.stabilityGate) == nil { return true }
+            return defaults.bool(forKey: Key.stabilityGate)
+        }
+        set { defaults.set(newValue, forKey: Key.stabilityGate) }
+    }
+
+    /// 保守的段落合并：只合并同栏、同字号、间距很小的单行。
+    var paragraphMergeEnabled: Bool {
+        get {
+            if defaults.object(forKey: Key.paragraphMerge) == nil { return true }
+            return defaults.bool(forKey: Key.paragraphMerge)
+        }
+        set { defaults.set(newValue, forKey: Key.paragraphMerge) }
+    }
+
+    var localAIEndpoint: String {
+        get {
+            let value = defaults.string(forKey: Key.localAIEndpoint)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return value?.isEmpty == false ? value! : LocalAIConfig.defaultEndpoint
+        }
+        set { defaults.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Key.localAIEndpoint) }
+    }
+
+    var localAIModel: String {
+        get {
+            let value = defaults.string(forKey: Key.localAIModel)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return value?.isEmpty == false ? value! : LocalAIConfig.defaultModel
+        }
+        set { defaults.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Key.localAIModel) }
+    }
+
+    var localAIAPIKey: String {
+        get { defaults.string(forKey: Key.localAIAPIKey) ?? "" }
+        set { defaults.set(newValue, forKey: Key.localAIAPIKey) }
+    }
+
+    var localAITemperature: Double {
+        get {
+            guard defaults.object(forKey: Key.localAITemperature) != nil else { return 0.1 }
+            return min(1.0, max(0.0, defaults.double(forKey: Key.localAITemperature)))
+        }
+        set { defaults.set(min(1.0, max(0.0, newValue)), forKey: Key.localAITemperature) }
+    }
+
+    var localAIMaxTokens: Int {
+        get {
+            guard defaults.object(forKey: Key.localAIMaxTokens) != nil else { return 800 }
+            return min(4096, max(64, defaults.integer(forKey: Key.localAIMaxTokens)))
+        }
+        set { defaults.set(min(4096, max(64, newValue)), forKey: Key.localAIMaxTokens) }
+    }
+
+    var localAIContextEnabled: Bool {
+        get {
+            if defaults.object(forKey: Key.localAIContext) == nil { return true }
+            return defaults.bool(forKey: Key.localAIContext)
+        }
+        set { defaults.set(newValue, forKey: Key.localAIContext) }
+    }
+
+    var localAIConfig: LocalAIConfig {
+        LocalAIConfig(endpoint: localAIEndpoint,
+                       model: localAIModel,
+                       apiKey: localAIAPIKey,
+                       temperature: localAITemperature,
+                       maxTokens: localAIMaxTokens)
     }
 
     /// 软件筛选方式。旧版本的 excludedApps 默认按黑名单解释，升级后行为不变。

@@ -64,7 +64,9 @@ actor TranslationService {
 
     // MARK: - 对外接口
 
-    func translate(texts: [String], from: String, to: String, mode: EngineKind) async throws -> [String: String] {
+    func translate(texts: [String], from: String, to: String, mode: EngineKind,
+                   localAIConfig: LocalAIConfig? = nil,
+                   context: [TranslationContextItem] = []) async throws -> [String: String] {
         try Task.checkCancellation()
         guard from != to else { return [:] }
         var result: [String: String] = [:]
@@ -73,7 +75,7 @@ actor TranslationService {
 
         let now = Date().timeIntervalSince1970
         for text in texts {
-            let key = cacheKey(from: from, to: to, text: text, mode: mode)
+            let key = cacheKey(from: from, to: to, text: text, mode: mode, config: localAIConfig)
             if let cached = cache[key] {
                 result[text] = cached
                 continue
@@ -107,15 +109,27 @@ actor TranslationService {
             try Task.checkCancellation()
             for (source, target) in translated {
                 result[source] = target
-                cache[cacheKey(from: from, to: to, text: source, mode: mode)] = target
+                cache[cacheKey(from: from, to: to, text: source, mode: mode, config: localAIConfig)] = target
             }
+        case .localAI:
+            guard let localAIConfig else { throw LocalAIError.invalidEndpoint }
+            let translated = try await LocalAIClient.translate(texts: pending, from: from, to: to,
+                                                              config: localAIConfig, context: context)
+            try Task.checkCancellation()
+            for (source, target) in translated {
+                result[source] = target
+                cache[cacheKey(from: from, to: to, text: source, mode: mode, config: localAIConfig)] = target
+            }
+            // 小模型可能只漏掉个别行。保留已成功的译文，由上层按 missing
+            // 显示“部分失败”，不要因为一行失败而丢掉整屏结果。
+            _ = Set(pending).subtracting(translated.keys)
         case .online:
             let translated = try await myMemoryTranslate(pending, from: from, to: to)
             // 切应用/锁屏会取消当前扫描；取消后不能写译文缓存，更不能写 45 秒负缓存。
             try Task.checkCancellation()
             for (source, target) in translated {
                 result[source] = target
-                cache[cacheKey(from: from, to: to, text: source, mode: mode)] = target
+                cache[cacheKey(from: from, to: to, text: source, mode: mode, config: localAIConfig)] = target
             }
             // 负缓存：失败或超长的文本 45 秒内不再发网络请求。
             let failed = Set(pending).subtracting(translated.keys)
@@ -130,8 +144,10 @@ actor TranslationService {
         return result
     }
 
-    private func cacheKey(from: String, to: String, text: String, mode: EngineKind) -> String {
-        "\(mode.rawValue)|\(from)|\(to)|\(text)"
+    private func cacheKey(from: String, to: String, text: String, mode: EngineKind,
+                          config: LocalAIConfig? = nil) -> String {
+        let tag = mode == .localAI ? "\(mode.rawValue)|\(config?.cacheSignature ?? "")" : mode.rawValue
+        return "\(tag)|\(from)|\(to)|\(text)"
     }
 
     private func trimCacheIfNeeded() {
