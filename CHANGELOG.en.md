@@ -1,3 +1,53 @@
+## 1.4.0 — 2026-12-13
+
+### Three engines
+
+- Added `EngineKind.localAI` and `LocalAIClient.swift` for any OpenAI-compatible `/v1/chat/completions` endpoint.
+- Added `LocalAISettingsWindow.swift`: endpoint, model, API key, temperature, max tokens, connection test and Bionic defaults.
+- Default Local AI endpoint `http://127.0.0.1:1235/v1`, model `qwen2.5-1.5b-instruct`.
+- Local AI requests a JSON string array; count mismatches retry line by line.
+- Suspicious-line retry: if the model echoes English or returns no CJK characters, retry that line separately; drop it if it still fails instead of painting the English source as a translation.
+- A partial failure keeps the rest of the screen's successful translations.
+
+### Stability and paragraphs
+
+- Added `TextStabilityGate.swift`: two-frame gate; translation starts when the second frame matches the text and has IoU ≥ 0.62 or is within the centre tolerance. Resets on app/window change.
+- `Analyzer.mergeParagraphLines`: same source language, font-size difference ≤ 1.5, horizontal overlap ≥ 55%, vertical gap ≤ 0.35 line height, total length ≤ 600.
+- Control window adds “translate after two stable frames” and “merge short lines in the same paragraph”.
+
+### Overlay and interaction
+
+- Overlay background now covers the union of the source-text rect and translated-text rect, fixing English leaking at the right/top/bottom when Chinese is shorter.
+- Multi-line hard height is at least the source paragraph height instead of only 2.5× a single line.
+- Typing protection is optional: no Accessibility prompt at launch; requested only when “Typing Protection…” is opened.
+- Control window is 460×748, engine menu uses `EngineKind.allCases`, and a “Local AI Settings…” button is added.
+
+### Retained 1.3.3.2 fixes
+
+- Persistent translation memory: JSON, up to 3000 entries, FIFO, dir 0700, file 0600, atomic writes.
+- Capture windows are re-enumerated every frame so the overlay is not OCR'd again.
+- Half-lines within 2 pt of the top/bottom edge are neither translated nor cached.
+- Lock screen, system modal and secure input are handled separately; capture, OCR, translation and UI apply check cancellation/generation.
+- `FocusProtector` AX queries run on a serial queue, off the main thread.
+- Language-pack lifecycle, case/punctuation-preserving cache keys, log permissions and rotation are retained.
+
+### Verification
+
+- `/Applications/ScreenLingo.app` is 1.4.0 / build 16 and passes `codesign --verify --deep --strict`.
+- Apple engine: Safari 30-paragraph page, paragraphs 16–18 translated in place; line spacing and bold preserved, no English ghosting on translated lines.
+- Local AI connection test: `连接成功，模型 qwen2.5-1.5b-instruct；测试译文：你好，这是一个连接测试。`
+- Local AI self-test: 3 English lines → Chinese in 0.37 s; 9B model 1.62 s for the same batch.
+- Online MyMemory: `Hello world` → `你好世界`.
+- Stability gate and paragraph merge appear in logs as `stability gate`, `groups` and merged block counts.
+- Full-page Local AI regression was interrupted by a full-screen video; no 30-paragraph pass report yet.
+
+### Limitations
+
+- Ad-hoc signing may require re-authorization after a rebuild.
+- The 1.5B local model is below Apple on-device quality; it is a low-spec/offline fallback. 9B is better but slower.
+- Both Windows reference projects were deployed in Parallels Windows 11 ARM and their UI, engines and overlay were verified; the full OCR→translation pipeline was limited by VM UIA/input injection and was not verified end to end.
+- No asitass source was copied (AGPL-3.0-or-later); only architecture and interaction ideas were used.
+
 ## 1.3.3 — 2026-12-13
 
 ### P0 lock-screen and final UI boundaries
