@@ -1,3 +1,25 @@
+## 1.3.2 — 2026-12-13
+
+### 边界修复（对应 1.3.1 只读审查 P0）
+
+- **锁屏/唤醒状态机**：普通锁屏不再依赖 `sessionDidResign`；改用 `CGSessionCopyCurrentDictionary()` 的 `CGSSessionScreenIsLocked`，并监听 `com.apple.screenIsLocked` / `screenIsUnlocked`。会话暂停与屏幕锁定分成两个状态，`systemDidWake` 先判断是否仍锁屏，锁屏不扫帧；恢复路径统一走 `resumeScanningIfPossible()`，确保重新 `startTimer()`。
+- **取消语义**：截屏返回后、OCR 前、翻译前、UI 更新前检查 `Task.isCancelled` 和 generation；OCR 的 `Task.detached` 句柄保存在 `analysisTask`，stop/切屏/锁屏会取消。翻译服务内部也检查取消，在线引擎在任务取消后不再发请求，避免把上一个界面/锁屏文字发出去。
+- **长译文几何**：`Analyzer` 现在返回全部 OCR 文字矩形（包括未翻译的 CJK/公式行）；覆盖层用已显示译文、全部源行和输入保护区共同计算上下边界。没有邻居时最多扩展到当前行高的 2.5 倍，不再退化为整屏；输入保护区也参与高度限制。
+
+### P1 修复
+
+- 菜单栏修改刷新间隔会同步 `removalDelay` 并刷新控制窗；菜单改语言/引擎/背景填充也会刷新控制窗。
+- 技术标识过滤：句内嵌邮箱/URL/路径整行跳过；`Continue.`、`Done.`、`(Optional)`、`Copy/Paste`、`On/Off` 不再被误判为代码。
+- `FocusProtector` 缓存按前台 PID 区分，切应用立即清空缓存。
+- 在线负缓存全部命中时抛出“冷却中”错误，不再静默返回空并显示绿色状态；本地 `.supported` 缺包会记入 `failedPairs`，避免每轮重复查语言可用性。
+- 翻译缓存 key 加入引擎类型，在线/本地缓存不会互相复用。
+- 自动检测启动时检查候选语言包，缺失会弹窗说明；不再只准备英语却静默部分失败。
+- 控制窗状态与 running 分离，`refresh()` 不再覆盖橙色错误/暂停提示；白名单零勾选文案改为“不会翻译任何窗口（除非勾选 Finder/应用）”。
+
+### 版本
+
+- 1.3.2 / build 8。安装包 `ScreenLingo-1.3.2.zip`。
+
 ## 1.3.1 — 2026-12-13
 
 ### 稳定性修复（对应只读审查 P0）

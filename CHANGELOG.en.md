@@ -1,3 +1,25 @@
+## 1.3.2 — 2026-12-13
+
+### Boundary fixes (review P0)
+
+- **Lock/wake state machine**: normal screen lock no longer relies on `sessionDidResign`; it reads `CGSSessionScreenIsLocked` from `CGSessionCopyCurrentDictionary()` and listens to `com.apple.screenIsLocked` / `screenIsUnlocked`. Session pause and screen lock are separate states; `systemDidWake` checks lock state first and does not scan while locked; every resume path funnels through `resumeScanningIfPossible()` so the timer is restarted.
+- **Cancellation**: checks `Task.isCancelled` and generation after capture, before OCR, before translation and before UI updates. The detached OCR task is stored as `analysisTask` and cancelled on stop/scene/app changes; the translator also checks cancellation, so online requests are not sent for an old app or lock screen.
+- **Long-translation geometry**: `Analyzer` now returns all OCR text rects, including untranslated CJK/formula lines. The overlay computes top/bottom bounds from visible translations, all source rows and protected fields. With no neighbours it grows to at most 2.5× the original row height instead of the full screen; protected fields also constrain height.
+
+### P1
+
+- Menu-bar interval changes sync `removalDelay` and refresh the control window; source/target/engine/cover changes also refresh it.
+- Technical filtering: lines with embedded emails/URLs/paths are skipped; `Continue.`, `Done.`, `(Optional)`, `Copy/Paste`, `On/Off` are no longer mistaken for code.
+- `FocusProtector` cache is keyed by frontmost PID and cleared on app activation.
+- When all texts are in the online negative cache, a “cooling down” error is thrown instead of silently returning empty and showing green. Local `.supported` missing-pair is recorded in `failedPairs` to avoid repeated LanguageAvailability checks.
+- Translation cache keys include the engine, so local/online cache entries do not cross.
+- Auto-detect checks candidate language packs at start and explains missing ones; it no longer silently only prepares English.
+- Control-window status is separate from `running`; `refresh()` no longer overwrites orange error/pause status. Whitelist-with-zero-selection copy now says no windows will be translated unless Finder/apps are selected.
+
+### Version
+
+- 1.3.2 / build 8. Package: `ScreenLingo-1.3.2.zip`.
+
 ## 1.3.1 — 2026-12-13
 
 ### Stability fixes (review P0)

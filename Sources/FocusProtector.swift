@@ -23,14 +23,25 @@ final class FocusProtector {
 
     private var cachedRegions: [Region] = []
     private var cachedAt: TimeInterval = 0
+    private var cachedPID: Int32?
+
+    func clearCache() {
+        cachedRegions = []
+        cachedAt = 0
+        cachedPID = nil
+    }
 
     func focusedEditableRegions() -> [Region] {
         guard Self.isTrusted else { return [] }
         let now = ProcessInfo.processInfo.systemUptime
-        if now - cachedAt < 0.5 {
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        // 只按时间缓存会在切换应用后的 0.5 秒内返回上一个应用的区域；
+        // PID 变化时立即失效，activeAppChanged 也会主动 clearCache。
+        if now - cachedAt < 0.5, cachedPID == frontPID {
             return cachedRegions
         }
         cachedAt = now
+        cachedPID = frontPID
         cachedRegions = []
 
         guard let frontApp = NSWorkspace.shared.frontmostApplication,

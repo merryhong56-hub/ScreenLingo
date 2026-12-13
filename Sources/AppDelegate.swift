@@ -24,7 +24,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var generation = 0
     private var timer: Timer?
     private var scanTask: Task<Void, Never>?
+    private var analysisTask: Task<[(DisplayShot, AnalyzerOutput)], Never>?
     private var sessionInactive = false
+    private var screenLocked = false
+    private var autoLanguagePromptShown = false
+
+    private var isPaused: Bool { sessionInactive || screenLocked }
     private var screenStates: [CGDirectDisplayID: (hash: UInt64, blocks: [OverlayBlock], thumbnail: [UInt8])] = [:]
     private var permissionAlertShown = false
     private var translationCache: [String: String] = [:]
@@ -64,8 +69,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(sessionDidBecomeActive),
                                                           name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
         DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(screenDidLock),
+            name: Notification.Name("com.apple.screenIsLocked"), object: nil)
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(screenDidUnlock),
+            name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
+        DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(activateFromSecondInstance),
             name: Notification.Name("com.merryhong.screentranslator.activate"), object: nil)
+        screenLocked = screenLockedNow()
         if CommandLine.arguments.contains("--autostart") {
             Task { await beginScanning() }
         } else {
@@ -149,7 +161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard interval != settings.interval else { return }
         settings.interval = interval
         updateRemovalDelay()
-        if running, !sessionInactive { startTimer() }
+        if running, !isPaused { startTimer() }
         control.refreshSettings()
     }
 
@@ -335,6 +347,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard language != settings.source else { return }
         settings.source = language
         restartIfRunning()
+        control.refreshSettings()
     }
 
     @objc private func selectTarget(_ sender: NSMenuItem) {
@@ -342,6 +355,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard language != settings.target else { return }
         settings.target = language
         restartIfRunning()
+        control.refreshSettings()
     }
 
     @objc private func selectEngine(_ sender: NSMenuItem) {
@@ -352,17 +366,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         settings.engine = engine
         restartIfRunning()
+        control.refreshSettings()
     }
 
     @objc private func toggleCover() {
         settings.coverBackground.toggle()
         overlay.coverBackground = settings.coverBackground
+        control.refreshSettings()
     }
 
     @objc private func selectInterval(_ sender: NSMenuItem) {
         guard let value = Settings.intervalOptions[safe: sender.tag] else { return }
+        guard value != settings.interval else { return }
         settings.interval = value
-        if running { startTimer() }
+        updateRemovalDelay()
+        if running, !isPaused { startTimer() }
+        control.refreshSettings()
     }
 
     @objc private func retryTranslation() {
@@ -425,6 +444,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard running else { return }
         // 任何应用被激活都先撤掉旧译文；包括切回本应用控制窗时，
         // 否则上一界面的译文会继续压在控制窗口/新界面上。
+        focusProtector.clearCache()
         generation += 1
         cancelCurrentScan()
         overlay.clear()
@@ -433,36 +453,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         scanOnce()
     }
 
-    @objc private func systemDidWake() {
-        guard running else { return }
-        sessionInactive = false
-        captureBackoffUntil = 0
-        generation += 1
-        cancelCurrentScan()
-        invalidateScanner()
-        screenStates.removeAll()
-        scanOnce()
+    /// 屏幕锁定状态。NSWorkspace.sessionDidResign 只覆盖会话切换，
+    /// 普通锁屏必须读 CGSession 字典或监听 com.apple.screenIsLocked。
+    private func screenLockedNow() -> Bool {
+        if let dict = CGSessionCopyCurrentDictionary() as? [String: Any] {
+            if let number = dict["CGSSessionScreenIsLocked"] as? NSNumber {
+                return number.boolValue
+            }
+            if let locked = dict["CGSSessionScreenIsLocked"] as? Bool {
+                return locked
+            }
+        }
+        return false
     }
 
-    @objc private func sessionDidResign() {
-        guard running, !sessionInactive else { return }
-        STLog.log("session resigned: pause scanning")
-        sessionInactive = true
+    private func pauseScanning(reason: String) {
+        guard running else { return }
+        STLog.log("pause scanning: \(reason)")
         generation += 1
-        scanTask?.cancel()
-        scanTask = nil
-        busy = false
+        cancelCurrentScan()
         timer?.invalidate()
         timer = nil
         overlay.hideAll()
         screenStates.removeAll()
-        control.showStatus("锁屏/会话非活动，翻译已暂停", color: .systemOrange)
+        control.showStatus(reason, color: .systemOrange)
+        updateStatusIcon()
     }
 
-    @objc private func sessionDidBecomeActive() {
-        guard running, sessionInactive else { return }
-        STLog.log("session active: resume scanning")
-        sessionInactive = false
+    /// 只有既没有锁屏、也没有会话暂停时才恢复；didWake 与解锁/会话恢复都走这里。
+    private func resumeScanningIfPossible() {
+        guard running, !isPaused else {
+            if running {
+                let reason = sessionInactive ? "会话非活动，翻译已暂停" : "屏幕已锁定，翻译暂停"
+                control.showStatus(reason, color: .systemOrange)
+            }
+            return
+        }
         captureBackoffUntil = 0
         captureFailures = 0
         generation += 1
@@ -472,6 +498,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         screenStates.removeAll()
         startTimer()
         scanOnce()
+    }
+
+    @objc private func screenDidLock() {
+        screenLocked = true
+        guard running else { return }
+        pauseScanning(reason: "屏幕已锁定，翻译暂停")
+    }
+
+    @objc private func screenDidUnlock() {
+        // 收到解锁通知就说明屏幕已经解锁；这里不要再用可能滞后的 CGSession 查询
+        // 覆盖成 true，否则会卡在“已解锁但仍暂停”。
+        screenLocked = false
+        guard running else { return }
+        resumeScanningIfPossible()
+    }
+
+    @objc private func systemDidWake() {
+        guard running else { return }
+        captureBackoffUntil = 0
+        captureFailures = 0
+        // 唤醒时可能还停在锁屏画面；锁屏就不要先扫一帧。
+        screenLocked = screenLockedNow()
+        generation += 1
+        cancelCurrentScan()
+        if isPaused {
+            control.showStatus("屏幕已锁定/会话未激活，翻译暂停", color: .systemOrange)
+            updateStatusIcon()
+            return
+        }
+        invalidateScanner()
+        screenStates.removeAll()
+        startTimer()
+        scanOnce()
+    }
+
+    @objc private func sessionDidResign() {
+        sessionInactive = true
+        guard running else { return }
+        pauseScanning(reason: "会话非活动，翻译已暂停")
+    }
+
+    @objc private func sessionDidBecomeActive() {
+        sessionInactive = false
+        screenLocked = screenLockedNow()
+        guard running, !isPaused else { return }
+        resumeScanningIfPossible()
     }
 
     @objc private func quitApp() {
@@ -529,8 +601,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
         }
+        if settings.engine == .local, settings.source == .auto {
+            await checkAutoLanguagePacks()
+        }
 
         startScanning()
+    }
+
+    /// 自动检测会按画面识别出 en/ja/ko/fr 等语言，但系统语言包是逐对安装的。
+    /// 启动时检查一遍候选语言，缺失时明确提示，而不是等到运行时变成“部分失败”。
+    private func checkAutoLanguagePacks() async {
+        guard !autoLanguagePromptShown else { return }
+        autoLanguagePromptShown = true
+        let candidates = ["en", "ja", "ko", "fr", "de", "es", "ru", "pt", "it"]
+        var missing: [String] = []
+        for code in candidates {
+            let installed = await translator.installedStatus(from: code, to: settings.target.code)
+            if !installed { missing.append(code) }
+        }
+        guard !missing.isEmpty else { return }
+        control.showStatus("自动检测缺少语言包：\(missing.joined(separator: "/"))", color: .systemOrange)
+        let alert = NSAlert()
+        alert.messageText = "自动检测需要多套离线语言包"
+        alert.informativeText = "当前目标语言缺少 \(missing.joined(separator: "、")) 的语言包。可以继续使用自动检测，识别到这些语言的行会显示“部分翻译失败”；也可以先固定源语言，或到系统设置下载对应语言包。"
+        alert.addButton(withTitle: "继续自动检测")
+        alert.addButton(withTitle: "准备英语包…")
+        if alert.runModal() == .alertSecondButtonReturn {
+            openLanguageWindow()
+        }
     }
 
     private func startScanning() {
@@ -538,12 +636,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         generation += 1
         running = true
         sessionInactive = false
+        screenLocked = screenLockedNow()
         scanTask?.cancel()
         scanTask = nil
         busy = false
         updateRemovalDelay()
         screenStates.removeAll()
         control.refresh(running: true)
+        if isPaused {
+            control.showStatus("屏幕已锁定/会话未激活，翻译暂停", color: .systemOrange)
+            updateStatusIcon()
+            return
+        }
+        control.showStatus("正在启动屏幕翻译…", color: .systemGreen)
         overlay.removeAll()
         invalidateScanner()
         if !FocusProtector.isTrusted, !settings.keyboardProtectionPrompted {
@@ -560,8 +665,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         generation += 1
         running = false
         sessionInactive = false
+        screenLocked = false
         scanTask?.cancel()
         scanTask = nil
+        analysisTask?.cancel()
+        analysisTask = nil
         timer?.invalidate()
         timer = nil
         busy = false
@@ -588,6 +696,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func cancelCurrentScan() {
         scanTask?.cancel()
         scanTask = nil
+        analysisTask?.cancel()
+        analysisTask = nil
         busy = false
     }
 
@@ -747,7 +857,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func scanOnce() {
-        guard running, !busy, !sessionInactive else { return }
+        guard running, !busy, !isPaused else { return }
         // 系统密码框/钥匙串等安全输入状态下，不读取、不覆盖屏幕，避免泄露或遮挡。
         if IsSecureEventInputEnabled() {
             overlay.hideAll()
@@ -802,10 +912,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let shots: [DisplayShot]
             do {
                 shots = try await scanner.captureAll()
-                DispatchQueue.main.async { [weak self] in self?.captureFailures = 0; self?.captureBackoffUntil = 0 }
+                // 取消标记只设置标志位；截屏返回后必须自己检查，否则旧任务仍会 OCR、
+                // 翻译甚至把上一个界面的文字发到在线引擎。
+                guard !Task.isCancelled,
+                      self.generation == currentGeneration,
+                      !self.isPaused else { return }
+                self.captureFailures = 0
+                self.captureBackoffUntil = 0
             } catch {
                 // 截屏失败不终止会话：退避后由定时器继续重试。权限被撤销时也保持
                 // “正在重试”状态，用户重新授权后无需重新开始。
+                guard !Task.isCancelled, !self.isPaused else { return }
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.running, self.generation == currentGeneration else { return }
                     self.captureFailures += 1
@@ -831,6 +948,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
 
+            guard !Task.isCancelled, self.generation == currentGeneration, !self.isPaused else { return }
             let focusRegions = focusProtector.focusedEditableRegions()
             let protectedByDisplay = Dictionary(shots.map { shot in
                 var rects = focusRegions.compactMap { localRects(fromQuartz: $0.rect, for: shot) }
@@ -860,21 +978,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let windowRegionsByDisplay = Dictionary(shots.map { shot in
                 (shot.displayID, windowRegions(for: shot))
             }, uniquingKeysWith: { first, _ in first })
-            let analyzed = await Task.detached(priority: .userInitiated) { [analyzer] in
+            guard !Task.isCancelled, self.generation == currentGeneration, !self.isPaused else { return }
+            let analysis = Task.detached(priority: .userInitiated) { [analyzer] in
                 changed.map { shot in
-                    autoreleasepool {
-                        (shot, analyzer.analyze(shot: shot, source: source, target: target,
-                                                windowRegions: windowRegionsByDisplay[shot.displayID] ?? [],
-                                                protectedRects: protectedByDisplay[shot.displayID] ?? []))
+                    if Task.isCancelled { return (shot, AnalyzerOutput(lines: [], allTextRects: [])) }
+                    return autoreleasepool {
+                        let output = analyzer.analyzeFull(
+                            shot: shot, source: source, target: target,
+                            windowRegions: windowRegionsByDisplay[shot.displayID] ?? [],
+                            protectedRects: protectedByDisplay[shot.displayID] ?? [])
+                        return (shot, output)
                     }
                 }
-            }.value
+            }
+            self.analysisTask = analysis
+            let analyzed = await analysis.value
+            if self.generation == currentGeneration { self.analysisTask = nil }
+            guard !Task.isCancelled, self.generation == currentGeneration, !self.isPaused else { return }
 
             // 汇总需要翻译的文本；常见界面用语直接用固定译法
             var translations: [String: String] = [:]
             var textGroups: [String: [String]] = [:]
-            for (_, lines) in analyzed {
-                for line in lines {
+            for (_, output) in analyzed {
+                for line in output.lines {
                     let cacheKey = "\(line.sourceCode)|\(line.text)"
                     if let term = UITermGlossary.translation(for: line.text, target: target) {
                         translations[cacheKey] = term
@@ -894,7 +1020,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
 
-            STLog.log("lines per shot: \(analyzed.map { $0.1.count }) groups=\(textGroups.mapValues { $0.count })")
+            STLog.log("lines per shot: \(analyzed.map { $0.1.lines.count }) groups=\(textGroups.mapValues { $0.count })")
             var partialFailures: [String] = []
 
             @MainActor func store(_ result: [String: String], sourceCode: String) {
@@ -907,6 +1033,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
 
             for (sourceCode, texts) in textGroups {
+                guard !Task.isCancelled, self.generation == currentGeneration, !self.isPaused else { return }
                 do {
                     let result = try await translator.translate(texts: texts, from: sourceCode,
                                                                  to: target.code, mode: engine)
@@ -917,6 +1044,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     STLog.log("translation group failed \(sourceCode): \(error.localizedDescription)")
                     partialFailures.append("\(sourceCode): \(error.localizedDescription)")
                     for text in texts {
+                        guard !Task.isCancelled, self.generation == currentGeneration, !self.isPaused else { return }
                         do {
                             let result = try await translator.translate(texts: [text], from: sourceCode,
                                                                          to: target.code, mode: engine)
@@ -932,9 +1060,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let changedThumbnails: [CGDirectDisplayID: [UInt8]] = Dictionary(changed.map { ($0.displayID, $0.thumbnail) },
                                                                              uniquingKeysWith: { first, _ in first })
             var results: [ScreenResult] = []
-            for (shot, lines) in analyzed {
+            for (shot, output) in analyzed {
                 var blocks: [OverlayBlock] = []
-                for line in lines {
+                for line in output.lines {
                     guard let translation = translations["\(line.sourceCode)|\(line.text)"] else { continue }
                     let cleaned = translation.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !cleaned.isEmpty else { continue }
@@ -948,13 +1076,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                                fontSize: line.fontSize,
                                                bold: line.bold))
                 }
-                STLog.log("screen \(shot.displayID) blocks=\(blocks.count) of lines=\(lines.count)")
+                STLog.log("screen \(shot.displayID) blocks=\(blocks.count) of lines=\(output.lines.count)")
                 results.append(ScreenResult(displayID: shot.displayID,
                                             screenFrame: shot.screenFrame,
                                             blocks: blocks,
                                             hash: shot.hash,
                                             fastRemove: sceneFastByDisplay[shot.displayID] ?? false,
-                                            protectedRects: protectedByDisplay[shot.displayID] ?? []))
+                                            protectedRects: protectedByDisplay[shot.displayID] ?? [],
+                                            sourceRects: output.allTextRects))
             }
 
             DispatchQueue.main.async { [weak self] in

@@ -14,6 +14,8 @@ final class OverlayView: NSView {
     }
     /// 当前焦点输入框区域；这些区域不画译文，并立即移除已有译文
     var protectedRects: [CGRect] = []
+    /// 本次 OCR 的全部文字行矩形；即使这一行不翻译，也作为长译文的上下障碍
+    var sourceRects: [CGRect] = []
     /// 本次画面是滚动/切页/切标签等大幅变化；未匹配的旧译文立即移除，不让残影盖住新界面
     var fastRemoveOnNextIngest = false
     /// 连续漏识别后多久开始淡出。按时间而不是扫描次数，避免 3 秒档残留 6 秒。
@@ -313,7 +315,10 @@ final class OverlayView: NSView {
 
     private func draw(_ block: AnimatedBlock) {
         let vertical = verticalBounds(for: block)
-        let maxHeight = max(block.currentRect.height, vertical.bottom - vertical.top)
+        // 没有相邻块时不能退化为整屏；最多允许当前行高度的 2.5 倍。
+        let hardCap = max(block.currentRect.height, block.currentRect.height * 2.5)
+        let gap = max(0, vertical.bottom - vertical.top)
+        let maxHeight = max(block.currentRect.height, min(gap, hardCap))
         var fontSize = block.currentFont
         var attributes = makeAttributes(block: block, fontSize: fontSize, color: block.currentColor)
         var measured = measure(text: block.text, attributes: attributes, width: block.currentRect.width + 1).size
@@ -361,21 +366,38 @@ final class OverlayView: NSView {
         context.restoreGState()
     }
 
-    /// 当前块上下最近的相邻块边界；用于限制译文行高，避免中文译文盖住邻行原文。
+    /// 当前块上下最近的障碍边界：已显示译文、本次 OCR 的所有源行、输入保护区。
+    /// 不能只看已翻译块，否则屏幕上只有一条英文时会退化为整屏高度。
     private func verticalBounds(for block: AnimatedBlock) -> (top: CGFloat, bottom: CGFloat) {
         let midY = block.currentRect.midY
+        let xRange = block.currentRect
         var top: CGFloat = 0
         var bottom = bounds.height
-        let xRange = block.currentRect
-        for other in animatedBlocks
-        where other !== block && other.currentAlpha > 0.01 && !other.removing {
-            let rect = other.currentRect
-            guard rect.maxX > xRange.minX && rect.minX < xRange.maxX else { continue }
+
+        func consider(_ rect: CGRect) {
+            guard !rect.isNull, rect.width > 1, rect.height > 1,
+                  rect.maxX > xRange.minX, rect.minX < xRange.maxX else { return }
+            // 当前行自己的源矩形/译文块不作为障碍；只有真正离开当前行的邻居才参与边界。
+            let intersect = rect.intersection(block.currentRect)
+            if !intersect.isNull, intersect.height >= block.currentRect.height * 0.45 {
+                return
+            }
             if rect.maxY <= midY {
                 top = max(top, rect.maxY + 1)
             } else if rect.minY >= midY {
                 bottom = min(bottom, rect.minY - 1)
             }
+        }
+
+        for other in animatedBlocks
+        where other !== block && other.currentAlpha > 0.01 && !other.removing {
+            consider(other.currentRect)
+        }
+        for rect in sourceRects {
+            consider(rect)
+        }
+        for rect in protectedRects {
+            consider(rect)
         }
         return (top, bottom)
     }
@@ -449,6 +471,7 @@ final class OverlayManager {
             }
             let view = views[result.displayID]
             view?.protectedRects = result.protectedRects
+            view?.sourceRects = result.sourceRects
             view?.fastRemoveOnNextIngest = result.fastRemove
             view?.blocks = result.blocks
             if needsOrder || panelsHidden {

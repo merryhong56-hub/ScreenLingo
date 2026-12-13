@@ -64,6 +64,7 @@ actor ScreenScanner {
             throw CaptureError.permissionDenied
         }
         let content = try await shareableContent()
+        try Task.checkCancellation()
 
         var shots: [DisplayShot] = []
         var seenDisplayIDs = Set<CGDirectDisplayID>()
@@ -80,6 +81,7 @@ actor ScreenScanner {
             configuration.showsCursor = false
             configuration.capturesAudio = false
 
+            try Task.checkCancellation()
             let image: CGImage
             do {
                 image = try await SCScreenshotManager.captureImage(contentFilter: filter,
@@ -87,6 +89,7 @@ actor ScreenScanner {
             } catch {
                 throw error
             }
+            try Task.checkCancellation()
             guard image.width > 0, image.height > 0 else { throw CaptureError.emptyImage }
             let (hash, thumbnail) = Self.fingerprint(of: image)
             STLog.log("display \(displayID) screen=\(screen.frame) display=\(display.width)x\(display.height) image=\(image.width)x\(image.height) hash=\(hash)")

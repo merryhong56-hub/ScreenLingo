@@ -3,6 +3,13 @@ import AppKit
 import Vision
 import NaturalLanguage
 
+struct AnalyzerOutput {
+    let lines: [RecognizedLine]
+    /// 本次 Vision 识别到的全部文字矩形（含被 CJK/公式/技术过滤掉的行），
+    /// 供覆盖层限制长译文高度，避免只根据已翻译块计算边界。
+    let allTextRects: [CGRect]
+}
+
 final class TextAnalyzer {
     /// 系统自带的英文词典（macOS 的 /usr/share/dict/words 是标准词典）。
     /// 用来拒绝“中文界面被英文 OCR 误识别成拉丁字母”的伪英文行。
@@ -50,6 +57,13 @@ final class TextAnalyzer {
     func analyze(shot: DisplayShot, source: AppLanguage, target: AppLanguage,
                  windowRegions: [WindowRegion] = [],
                  protectedRects: [CGRect] = []) -> [RecognizedLine] {
+        analyzeFull(shot: shot, source: source, target: target,
+                    windowRegions: windowRegions, protectedRects: protectedRects).lines
+    }
+
+    func analyzeFull(shot: DisplayShot, source: AppLanguage, target: AppLanguage,
+                     windowRegions: [WindowRegion] = [],
+                     protectedRects: [CGRect] = []) -> AnalyzerOutput {
         var lines: [RecognizedLine] = []
 
         let request = VNRecognizeTextRequest()
@@ -70,14 +84,36 @@ final class TextAnalyzer {
         do {
             try handler.perform([request])
         } catch {
-            return []
+            return AnalyzerOutput(lines: [], allTextRects: [])
         }
-        guard let observations = request.results else { return [] }
+        guard let observations = request.results else {
+            return AnalyzerOutput(lines: [], allTextRects: [])
+        }
 
         let imageWidth = CGFloat(shot.image.width)
         let imageHeight = CGFloat(shot.image.height)
         let scale = shot.scale
         let screenSize = shot.pointSize
+
+        // 先收集所有可见文字行矩形，不在这里做内容过滤；这些矩形会作为覆盖层的
+        // “邻行障碍”，包括不会翻译的中文、公式和路径行。
+        let allTextRects: [CGRect] = observations.compactMap { observation in
+            let box = observation.boundingBox
+            let pixelRect = CGRect(x: box.minX * imageWidth,
+                                   y: (1 - box.maxY) * imageHeight,
+                                   width: box.width * imageWidth,
+                                   height: box.height * imageHeight)
+            guard pixelRect.width > 2, pixelRect.height > 2 else { return nil }
+            let pointRect = CGRect(x: pixelRect.minX / scale,
+                                   y: pixelRect.minY / scale,
+                                   width: pixelRect.width / scale,
+                                   height: pixelRect.height / scale)
+            guard pointRect.height >= 6.5, pointRect.height <= 900, pointRect.width >= 4 else { return nil }
+            if shot.menuBarInset > 0, pointRect.minY < shot.menuBarInset - 1 { return nil }
+            let clamped = pointRect.intersection(CGRect(origin: .zero, size: screenSize))
+            guard !clamped.isNull, clamped.width > 3, clamped.height > 3 else { return nil }
+            return clamped
+        }
 
         for observation in observations {
             guard let candidate = observation.topCandidates(1).first else { continue }
@@ -178,7 +214,8 @@ final class TextAnalyzer {
                 deduped.append(line)
             }
         }
-        return deduped.sorted { $0.rect.minY < $1.rect.minY }
+        return AnalyzerOutput(lines: deduped.sorted { $0.rect.minY < $1.rect.minY },
+                              allTextRects: allTextRects)
     }
 
     private static func iou(_ a: CGRect, _ b: CGRect) -> CGFloat {
@@ -340,16 +377,22 @@ final class TextAnalyzer {
         if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("www.") {
             return true
         }
-        // 绝对路径、Windows 路径、URL 片段、单个代码标识符不在 UI 翻译范围内。
-        if trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") ||
-            trimmed.hasPrefix("C:\\") || trimmed.hasPrefix("\\") {
-            return true
-        }
+        // 句子内嵌的邮箱、URL、绝对路径也整行跳过，避免只改坏地址而保留半句译文。
+        // 只匹配真正的路径/URL 形态，不把句末句号、普通括号当成技术标识。
+        if trimmed.range(of: #"(?:^|\s)(?:/|~/|[A-Za-z]:\\|\\\\).*\S"#,
+                         options: .regularExpression) != nil { return true }
+        if trimmed.range(of: #"(?i)(?:https?://|www\.)\S+"#,
+                         options: .regularExpression) != nil { return true }
+        if trimmed.range(of: #"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#,
+                         options: .regularExpression) != nil { return true }
         if trimmed.contains("::") || trimmed.contains("->") { return true }
-        // 无空格的单个 token：包含路径分隔符、下划线、点号或函数括号，明显是代码/路径。
+        // 无空格的单个 token：只把下划线/反斜杠/连续斜杠/函数调用当作代码；
+        // 单个句号、普通斜杠（Copy/Paste、On/Off）和括号（(Optional)）不算。
         if !trimmed.contains(where: { $0.isWhitespace }),
            trimmed.count >= 4,
-           trimmed.range(of: #"[._/\\()]"#, options: .regularExpression) != nil {
+           (trimmed.contains("_") || trimmed.contains("\\") ||
+            trimmed.contains("//") ||
+            trimmed.range(of: #"\w+\([^)]*\)"#, options: .regularExpression) != nil) {
             return true
         }
         // PascalCase/camelCase 代码标识符（如 SCContentFilter、VNRecognizeTextRequest）。
@@ -367,13 +410,16 @@ final class TextAnalyzer {
     }
 
     private func isCodeIdentifier(_ raw: String) -> Bool {
-        let token = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var token = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 句末标点不改变词性：Continue. / Done. 是普通 UI 文案，不是路径。
+        token = token.trimmingCharacters(in: CharacterSet(charactersIn: ".,;:!?）)]}"))
+        token = token.trimmingCharacters(in: CharacterSet(charactersIn: "（([{）)]}"))
         guard !token.isEmpty, !token.contains(where: { $0.isWhitespace }) else { return false }
-        if token.contains("_") || token.contains("/") || token.contains("\\") ||
-            token.contains(".") || token.contains("(") || token.contains(")") ||
-            token.contains("::") || token.contains("->") {
-            return true
-        }
+        if token.hasPrefix("/") || token.hasPrefix("~/") ||
+            token.hasPrefix("\\") || token.contains("::") || token.contains("->") ||
+            token.contains("_") || token.contains("\\") { return true }
+        // 只把中间带点的无空格 token 当代码；普通句号已在上一步剥掉。
+        if token.contains("."), !token.hasSuffix(".") { return true }
         return token.count >= 8 &&
             token.range(of: #"^[A-Z][A-Za-z0-9]*[A-Z][A-Za-z0-9]*$"#,
                         options: .regularExpression) != nil

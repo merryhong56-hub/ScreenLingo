@@ -67,6 +67,8 @@ struct ScreenResult {
     let fastRemove: Bool
     /// 当前焦点输入框的区域（屏幕局部坐标）；这些区域不画译文
     let protectedRects: [CGRect]
+    /// 本次 OCR 的全部文字行矩形，含未翻译的 CJK/公式/技术行；用于限制译文高度
+    let sourceRects: [CGRect]
 }
 
 /// RGBA8（sRGB）像素缓冲，第一行对应图像顶部

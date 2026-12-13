@@ -17,6 +17,8 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
     private var excludedLabel: NSTextField!
     private var keyboardLabel: NSTextField!
     private var retryButton: NSButton!
+    private var statusMessage = "已停止"
+    private var statusColor: NSColor = .secondaryLabelColor
 
     var onToggle: (() -> Void)?
     var onSource: ((AppLanguage) -> Void)?
@@ -54,6 +56,8 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
     }
 
     func showStatus(_ text: String, color: NSColor) {
+        statusMessage = text
+        statusColor = color
         guard startButton != nil else { return }
         statusLabel.stringValue = text
         statusLabel.textColor = color
@@ -62,8 +66,15 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
     func refresh(running: Bool) {
         guard startButton != nil else { return }
         startButton.title = running ? "停止屏幕翻译" : "开始屏幕翻译"
-        statusLabel.stringValue = running ? "正在实时翻译屏幕" : "已停止"
-        statusLabel.textColor = running ? .systemGreen : .secondaryLabelColor
+        if !running {
+            statusMessage = "已停止"
+            statusColor = .secondaryLabelColor
+        } else if statusMessage == "已停止" || statusMessage.isEmpty {
+            statusMessage = "正在实时翻译屏幕"
+            statusColor = .systemGreen
+        }
+        statusLabel.stringValue = statusMessage
+        statusLabel.textColor = statusColor
         retryButton?.isHidden = !running
         sourcePopup?.selectItem(withTitle: settings.source.name)
         targetPopup?.selectItem(withTitle: settings.target.name)
@@ -80,7 +91,7 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
             excludedLabel?.textColor = selected == 0 ? .secondaryLabelColor : .systemOrange
             excludeButton?.title = "选择不翻译的软件…"
         case .include:
-            excludedLabel?.stringValue = selected == 0 ? "未勾选任何软件，只按桌面设置翻译" : "只翻译勾选的 \(selected) 个应用"
+            excludedLabel?.stringValue = selected == 0 ? "不会翻译任何窗口（除非勾选 Finder/应用）" : "只翻译勾选的 \(selected) 个应用"
             excludedLabel?.textColor = selected == 0 ? .systemOrange : .systemGreen
             excludeButton?.title = "选择只翻译的软件…"
         }
