@@ -1,8 +1,15 @@
 import Foundation
 
 /// 仅在设置 ST_LOG=1 时写日志，正常使用不产生任何文件。
+private func diagnosticFlagEnabled(_ name: String) -> Bool {
+    guard let raw = ProcessInfo.processInfo.environment[name]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+        return false
+    }
+    return ["1", "true", "yes", "on"].contains(raw)
+}
+
 enum STLog {
-    static let enabled = ProcessInfo.processInfo.environment["ST_LOG"] != nil
+    static let enabled = diagnosticFlagEnabled("ST_LOG")
     private static let queue = DispatchQueue(label: "com.merryhong.screentranslator.log")
     private static let path = "/tmp/screen-translator.log"
 
@@ -25,5 +32,6 @@ enum STLog {
 }
 
 enum STDump {
-    static let enabled = ProcessInfo.processInfo.environment["ST_DUMP"] != nil
+    /// 启用后会把完整屏幕截图写入 /tmp；仅接受明确的 true 值。
+    static let enabled = diagnosticFlagEnabled("ST_DUMP")
 }

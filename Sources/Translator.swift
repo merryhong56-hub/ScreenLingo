@@ -31,7 +31,11 @@ actor TranslationService {
     private var failedPairs: Set<String> = []
     /// 在线失败的文本短时间内不再重试，避免 0.1 秒档把匿名额度瞬间打光。
     private var onlineFailureUntil: [String: Double] = [:]
-    private var lastOnlineRequestAt: Double = 0
+    /// 下一次允许发起在线请求的时间戳；在 actor 内先占位再 await，
+    /// 避免多个调用同时睡醒后一起发请求。
+    private var nextOnlineSlotAt: Double = 0
+    /// 同一时间只允许一个 MyMemory HTTP 请求在途。
+    private var onlineRequestInFlight = false
 
     // MARK: - 语言包状态
 
@@ -41,7 +45,8 @@ actor TranslationService {
         failedPairs.removeAll()
         onlineFailureUntil.removeAll()
         localSessions.removeAll()
-        lastOnlineRequestAt = 0
+        nextOnlineSlotAt = 0
+        onlineRequestInFlight = false
         cache.removeAll()
     }
 
@@ -96,13 +101,6 @@ actor TranslationService {
                 cache[cacheKey(from: from, to: to, text: source, mode: mode)] = target
             }
         case .online:
-            let now = Date().timeIntervalSince1970
-            let wait = max(0, 0.65 - (now - lastOnlineRequestAt))
-            if wait > 0 {
-                try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
-            }
-            try Task.checkCancellation()
-            lastOnlineRequestAt = Date().timeIntervalSince1970
             let translated = try await myMemoryTranslate(pending, from: from, to: to)
             // 切应用/锁屏会取消当前扫描；取消后不能写译文缓存，更不能写 45 秒负缓存。
             try Task.checkCancellation()
@@ -205,25 +203,41 @@ actor TranslationService {
         let source = myMemoryCode(from)
         let target = myMemoryCode(to)
         var result: [String: String] = [:]
-        let chunkSize = 4
 
-        for chunkStart in stride(from: 0, to: texts.count, by: chunkSize) {
+        // 串行发送，并在每个 HTTP 请求前执行间隔控制。原先的批次级等待
+        // 配合 4 路 task group，实际会在每批内同时发出多个请求。
+        for text in texts {
             try Task.checkCancellation()
-            let chunk = Array(texts[chunkStart..<min(chunkStart + chunkSize, texts.count)])
-            try await withThrowingTaskGroup(of: (String, String?).self) { group in
-                for text in chunk {
-                    group.addTask { [source, target] in
-                        if Task.isCancelled { throw CancellationError() }
-                        let translated = try await Self.myMemoryOne(text: text, source: source, target: target)
-                        return (text, translated)
-                    }
-                }
-                for try await (text, translated) in group {
-                    if let translated { result[text] = translated }
-                }
-            }
+            try await acquireOnlineSlot()
+            defer { onlineRequestInFlight = false }
+            let translated = try await Self.myMemoryOne(text: text, source: source, target: target)
+            if let translated { result[text] = translated }
         }
         return result
+    }
+
+
+    /// 串行化在线请求，并按请求开始时间做 0.65 秒间隔。
+    /// actor 在 await 期间可重入，因此必须先占住 nextOnlineSlotAt，
+    /// 再睡眠等待，不能等睡醒后才更新时间戳。
+    private func acquireOnlineSlot() async throws {
+        while onlineRequestInFlight {
+            try await Task.sleep(nanoseconds: 50_000_000)
+            try Task.checkCancellation()
+        }
+        onlineRequestInFlight = true
+
+        let now = Date().timeIntervalSince1970
+        let slot = max(now, nextOnlineSlotAt)
+        nextOnlineSlotAt = slot + 0.65
+        if slot > now {
+            do {
+                try await Task.sleep(nanoseconds: UInt64((slot - now) * 1_000_000_000))
+            } catch {
+                onlineRequestInFlight = false
+                throw error
+            }
+        }
     }
 
     private static func myMemoryOne(text: String, source: String, target: String) async throws -> String? {

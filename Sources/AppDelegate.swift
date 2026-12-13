@@ -150,7 +150,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if engine == .online && !settings.onlineConsentGiven {
             let alert = NSAlert()
             alert.messageText = "在线翻译会发送识别出的文字"
-            alert.informativeText = "在线引擎使用 MyMemory 服务：只有文字会发送到网络，截图不会上传。是否继续？"
+            alert.informativeText = "在线引擎使用 MyMemory 服务：屏幕 OCR 识别出的待翻译文字（可能包含非英文内容）会发送到 MyMemory；截图、窗口标题和应用信息不会上传。是否继续？"
             alert.addButton(withTitle: "同意并继续")
             alert.addButton(withTitle: "取消")
             if alert.runModal() != .alertFirstButtonReturn {
@@ -1245,7 +1245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func confirmOnlineConsent() -> Bool {
         let alert = NSAlert()
         alert.messageText = "使用在线翻译？"
-        alert.informativeText = "在线翻译会把屏幕上识别到的英文文本发送到第三方服务 MyMemory（mymemory.translated.net）进行翻译。\n\n本地离线翻译不会上传任何内容。"
+        alert.informativeText = "在线翻译会把屏幕 OCR 识别出的待翻译文字（可能包含非英文内容）发送到第三方服务 MyMemory（mymemory.translated.net）。截图、窗口标题和应用信息不会上传。\n\n本地离线翻译不会上传任何内容。"
         alert.addButton(withTitle: "使用在线翻译")
         alert.addButton(withTitle: "取消")
         let response = alert.runModal()

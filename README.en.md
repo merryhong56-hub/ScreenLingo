@@ -20,7 +20,7 @@ ScreenLingo is a native macOS screen translator: real-time screen capture → Vi
 
 ## Privacy
 
-Screenshots are processed in memory only and are never uploaded. The online MyMemory engine sends only OCR text (no screenshots, window titles or app metadata) and asks for consent first. Apple Translation runs on-device. There is no telemetry or account system; `ST_LOG` stays local and `ST_DUMP` is off by default.
+Screenshots are processed in memory only and are never uploaded. The online MyMemory engine sends only OCR text (no screenshots, window titles or app metadata) and asks for consent first. Apple Translation runs on-device. There is no telemetry or account system; `ST_LOG=1` writes local logs. `ST_DUMP=1` writes full screenshots to `/tmp/st_capture_<displayID>.png`, which may contain private on-screen information. Both are disabled by default; `0` does not enable them. Delete diagnostic screenshots after debugging.
 
 ## Refresh interval
 

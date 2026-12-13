@@ -115,18 +115,25 @@ actor ScreenScanner {
     static func fingerprint(of image: CGImage) -> (UInt64, [UInt8]) {
         let width = 320, height = 200
         var buffer = [UInt8](repeating: 0, count: width * height)
-        var hash: UInt64 = 0xcbf29ce484222325
-        guard let context = CGContext(data: &buffer, width: width, height: height,
-                                      bitsPerComponent: 8, bytesPerRow: width,
-                                      space: CGColorSpaceCreateDeviceGray(),
-                                      bitmapInfo: CGImageAlphaInfo.none.rawValue) else {
-            return (0, buffer)
+        // CGContext 只在 withUnsafeMutableBytes 闭包内持有数组指针，
+        // 避免将 Swift Array 的临时指针保存到闭包之外继续使用。
+        let hash: UInt64? = buffer.withUnsafeMutableBytes { rawBuffer in
+            guard let baseAddress = rawBuffer.baseAddress,
+                  let context = CGContext(data: baseAddress, width: width, height: height,
+                                          bitsPerComponent: 8, bytesPerRow: width,
+                                          space: CGColorSpaceCreateDeviceGray(),
+                                          bitmapInfo: CGImageAlphaInfo.none.rawValue) else {
+                return nil
+            }
+            context.interpolationQuality = .low
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+            var value: UInt64 = 0xcbf29ce484222325
+            for byte in rawBuffer.bindMemory(to: UInt8.self) {
+                value = (value ^ UInt64(byte)) &* 0x100000001b3
+            }
+            return value
         }
-        context.interpolationQuality = .low
-        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-        for byte in buffer {
-            hash = (hash ^ UInt64(byte)) &* 0x100000001b3
-        }
-        return (hash, buffer)
+        return (hash ?? 0, buffer)
     }
 }

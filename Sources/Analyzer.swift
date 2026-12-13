@@ -604,9 +604,8 @@ final class TextAnalyzer {
         var strongInkCount = 0
         let bgColor = background.srgbComponentsSafe
         let thresholdBase: CGFloat = 42
-        var samples: [(Int, Int, Int, CGFloat)] = []
-        samples.reserveCapacity(total)
-
+        // 第一遍只统计阈值，不缓存逐像素 tuple；大块 Retina/4K 文本区域
+        // 不再按像素数量分配临时数组。
         for y in stride(from: y0, through: y1, by: 1) {
             for x in stride(from: x0, through: x1, by: 1) {
                 let (r, g, b) = pixels.rgb(x: x, y: y)
@@ -616,13 +615,22 @@ final class TextAnalyzer {
                 let distance = sqrt(dr * dr + dg * dg + db * db) * 441.0
                 if distance > thresholdBase { strongInkCount += 1 }
                 if distance > maxDistance { maxDistance = distance }
-                samples.append((r, g, b, distance))
             }
         }
 
+        // 第二遍直接累计墨色像素的 RGB。
         let threshold = max(thresholdBase, maxDistance * 0.55)
-        for (r, g, b, distance) in samples where distance >= threshold {
-            inkR += r; inkG += g; inkB += b; inkCount += 1
+        for y in stride(from: y0, through: y1, by: 1) {
+            for x in stride(from: x0, through: x1, by: 1) {
+                let (r, g, b) = pixels.rgb(x: x, y: y)
+                let dr = CGFloat(r) / 255 - bgColor.0
+                let dg = CGFloat(g) / 255 - bgColor.1
+                let db = CGFloat(b) / 255 - bgColor.2
+                let distance = sqrt(dr * dr + dg * dg + db * db) * 441.0
+                if distance >= threshold {
+                    inkR += r; inkG += g; inkB += b; inkCount += 1
+                }
+            }
         }
 
         let textColor: NSColor
