@@ -289,12 +289,36 @@ final class TextAnalyzer {
         guard previous.sourceCode == next.sourceCode else { return false }
         guard previous.text.count + next.text.count <= 600 else { return false }
         guard abs(previous.fontSize - next.fontSize) <= 1.5 else { return false }
+        // 列表项、编号项不合并；几何相邻不代表语义同段。
+        guard !hasListMarker(previous.text), !hasListMarker(next.text) else { return false }
+        // 左边缘必须基本对齐；不同栏/表格列的缩进差通常明显更大。
+        let leftTolerance = max(2.5, min(previous.fontSize, next.fontSize) * 0.45)
+        guard abs(previous.rect.minX - next.rect.minX) <= leftTolerance else { return false }
+        // 上一行以句末标点结束、下一行以大写字母开头：更像新句子/新列表项。
+        if endsWithTerminator(previous.text), startsWithUppercase(next.text) { return false }
         let overlap = horizontalOverlap(previous.rect, next.rect)
         let minWidth = min(previous.rect.width, next.rect.width)
         guard minWidth > 0, overlap / minWidth >= 0.55 else { return false }
         let gap = next.rect.minY - previous.rect.maxY
         let maxGap = max(4, min(previous.rect.height, next.rect.height) * 0.35)
         return gap >= -1.5 && gap <= maxGap
+    }
+
+    private static func hasListMarker(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return trimmed.range(of: #"^(?:[-*•·]|\d{1,3}[.)、]|[A-Za-z][.)])\s+"#,
+                            options: .regularExpression) != nil
+    }
+
+    private static func endsWithTerminator(_ text: String) -> Bool {
+        guard let last = text.trimmingCharacters(in: .whitespacesAndNewlines).last else { return false }
+        return ".!?;:。！？；：".contains(last)
+    }
+
+    private static func startsWithUppercase(_ text: String) -> Bool {
+        guard let first = text.trimmingCharacters(in: .whitespacesAndNewlines).first else { return false }
+        return first.isUppercase
     }
 
     private static func horizontalOverlap(_ a: CGRect, _ b: CGRect) -> CGFloat {

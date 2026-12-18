@@ -2,6 +2,7 @@ import AppKit
 
 /// 一个小控制窗：开始/停止、语言、引擎和权限入口。
 /// 即使菜单栏图标被刘海挡住，也能从 Dock 图标重新打开它。
+/// 1.4.3 起内容放进可滚动容器，窗口可缩放，并补充 VoiceOver 标签。
 final class ControlWindowController: NSObject, NSWindowDelegate {
     private let settings: Settings
     private var window: NSWindow?
@@ -11,9 +12,12 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
     private var targetPopup: NSPopUpButton!
     private var enginePopup: NSPopUpButton!
     private var intervalPopup: NSPopUpButton!
+    private var captureScopePopup: NSPopUpButton!
     private var coverCheckbox: NSButton!
     private var stabilityCheckbox: NSButton!
     private var paragraphCheckbox: NSButton!
+    private var fallbackLocalCheckbox: NSButton!
+    private var fallbackOnlineCheckbox: NSButton!
     private var localAIButton: NSButton!
     private var filterModePopup: NSPopUpButton!
     private var excludeButton: NSButton!
@@ -33,7 +37,13 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
     var onCover: ((Bool) -> Void)?
     var onStability: ((Bool) -> Void)?
     var onParagraph: ((Bool) -> Void)?
+    var onCaptureScope: ((CaptureScope) -> Void)?
+    var onFallbackLocal: ((Bool) -> Void)?
+    var onFallbackOnline: ((Bool) -> Void)?
     var onLocalAISettings: (() -> Void)?
+    var onGlossary: (() -> Void)?
+    var onMemory: (() -> Void)?
+    var onDiagnostics: (() -> Void)?
     var onPermission: (() -> Void)?
     var onLanguagePack: (() -> Void)?
     var onExcludeApps: (() -> Void)?
@@ -75,6 +85,7 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
         guard startButton != nil else { return }
         statusLabel.stringValue = text
         statusLabel.textColor = color
+        statusLabel.setAccessibilityValue(text)
     }
 
     func refresh(running: Bool) {
@@ -96,6 +107,7 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
         }
         statusLabel.stringValue = statusMessage
         statusLabel.textColor = statusColor
+        statusLabel.setAccessibilityValue(statusMessage)
         retryButton?.isHidden = !running || starting
         sourcePopup?.selectItem(withTitle: settings.source.name)
         targetPopup?.selectItem(withTitle: settings.target.name)
@@ -104,9 +116,17 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
             let index = Settings.intervalOptions.firstIndex(of: settings.interval) ?? 0
             intervalPopup.selectItem(at: index)
         }
+        captureScopePopup?.selectItem(withTitle: settings.captureScope.name)
         coverCheckbox?.state = settings.coverBackground ? .on : .off
         stabilityCheckbox?.state = settings.stabilityGateEnabled ? .on : .off
         paragraphCheckbox?.state = settings.paragraphMergeEnabled ? .on : .off
+        fallbackLocalCheckbox?.state = settings.fallbackToLocalEnabled ? .on : .off
+        fallbackOnlineCheckbox?.state = settings.fallbackToOnlineEnabled ? .on : .off
+        // 保持可点击：未同意在线翻译时勾选会弹出确认，由 AppDelegate 决定是否开启。
+        fallbackOnlineCheckbox?.isEnabled = true
+        fallbackOnlineCheckbox?.toolTip = settings.onlineConsentGiven
+            ? "主引擎失败时允许把未翻译的文字发送到 MyMemory"
+            : "需要先同意在线翻译（勾选此项时会弹出确认）"
         localAIButton?.isEnabled = settings.engine == .localAI
         let selected = settings.selectedBundleIDs.count
         switch settings.appFilterMode {
@@ -126,16 +146,36 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
     }
 
     private func build() {
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 748),
-                            styleMask: [.titled, .closable],
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 470, height: 760),
+                            styleMask: [.titled, .closable, .resizable],
                             backing: .buffered, defer: false)
         panel.title = "ScreenLingo · 屏幕翻译"
         panel.isReleasedWhenClosed = false
         panel.delegate = self
+        panel.minSize = NSSize(width: 430, height: 480)
         panel.center()
 
         let content = NSView()
         panel.contentView = content
+
+        let scroll = NSScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        content.addSubview(scroll)
+        NSLayoutConstraint.activate([
+            scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: content.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: content.bottomAnchor)
+        ])
+
+        let document = FlippedView()
+        document.translatesAutoresizingMaskIntoConstraints = false
+        scroll.documentView = document
+        document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor).isActive = true
 
         let stack = NSStackView()
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -143,11 +183,12 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
         stack.alignment = .leading
         stack.spacing = 11
         stack.edgeInsets = NSEdgeInsets(top: 18, left: 20, bottom: 16, right: 20)
-        content.addSubview(stack)
+        document.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: content.topAnchor)
+            stack.leadingAnchor.constraint(equalTo: document.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: document.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: document.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: document.bottomAnchor)
         ])
 
         let title = NSTextField(labelWithString: "ScreenLingo")
@@ -162,16 +203,19 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
         statusLabel = NSTextField(labelWithString: "已停止")
         statusLabel.font = .systemFont(ofSize: 13, weight: .medium)
         statusLabel.textColor = .secondaryLabelColor
+        statusLabel.setAccessibilityLabel("翻译状态")
         stack.addArrangedSubview(statusLabel)
 
         retryButton = NSButton(title: "重试翻译", target: self, action: #selector(retry))
         retryButton.bezelStyle = .rounded
         retryButton.isHidden = true
+        retryButton.setAccessibilityLabel("重试翻译并清空失败状态")
+        retryButton.toolTip = "重新翻译当前画面；只清除失败状态和内存缓存，不会删除翻译记忆"
         stack.addArrangedSubview(retryButton)
 
-        sourcePopup = makePopup(AppLanguage.sources.map { $0.name }, action: #selector(sourceChanged))
-        targetPopup = makePopup(AppLanguage.targets.map { $0.name }, action: #selector(targetChanged))
-        enginePopup = makePopup(EngineKind.allCases.map { $0.name }, action: #selector(engineChanged))
+        sourcePopup = makePopup(AppLanguage.sources.map { $0.name }, action: #selector(sourceChanged), label: "源语言")
+        targetPopup = makePopup(AppLanguage.targets.map { $0.name }, action: #selector(targetChanged), label: "目标语言")
+        enginePopup = makePopup(EngineKind.allCases.map { $0.name }, action: #selector(engineChanged), label: "翻译引擎")
 
         stack.addArrangedSubview(row("源语言", sourcePopup))
         stack.addArrangedSubview(row("目标语言", targetPopup))
@@ -179,11 +223,15 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
 
         localAIButton = NSButton(title: "本地 AI 设置…", target: self, action: #selector(openLocalAISettings))
         localAIButton.bezelStyle = .rounded
+        localAIButton.setAccessibilityLabel("打开本地 AI 设置")
         stack.addArrangedSubview(localAIButton)
 
-        intervalPopup = makePopup(Settings.intervalOptions.map(Self.intervalTitle), action: #selector(intervalChanged))
+        intervalPopup = makePopup(Settings.intervalOptions.map(Self.intervalTitle), action: #selector(intervalChanged), label: "刷新间隔")
         intervalPopup.selectItem(at: 0)
         stack.addArrangedSubview(row("刷新间隔", intervalPopup))
+
+        captureScopePopup = makePopup(CaptureScope.allCases.map { $0.name }, action: #selector(captureScopeChanged), label: "翻译范围")
+        stack.addArrangedSubview(row("翻译范围", captureScopePopup))
 
         coverCheckbox = NSButton(checkboxWithTitle: "用背景色盖住原文", target: self, action: #selector(coverChanged))
         coverCheckbox.font = .systemFont(ofSize: 13)
@@ -197,6 +245,18 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
         paragraphCheckbox.font = .systemFont(ofSize: 13)
         stack.addArrangedSubview(paragraphCheckbox)
 
+        fallbackLocalCheckbox = NSButton(checkboxWithTitle: "主引擎失败时回退到 Apple 本地翻译（离线）",
+                                         target: self, action: #selector(fallbackLocalChanged))
+        fallbackLocalCheckbox.font = .systemFont(ofSize: 13)
+        fallbackLocalCheckbox.setAccessibilityLabel("主引擎失败时自动回退到 Apple 本地离线翻译")
+        stack.addArrangedSubview(fallbackLocalCheckbox)
+
+        fallbackOnlineCheckbox = NSButton(checkboxWithTitle: "允许回退到在线 MyMemory（需已同意联网）",
+                                          target: self, action: #selector(fallbackOnlineChanged))
+        fallbackOnlineCheckbox.font = .systemFont(ofSize: 13)
+        fallbackOnlineCheckbox.setAccessibilityLabel("允许主引擎失败时自动回退到在线 MyMemory")
+        stack.addArrangedSubview(fallbackOnlineCheckbox)
+
         let buttons = NSStackView()
         buttons.orientation = .horizontal
         buttons.spacing = 10
@@ -205,18 +265,21 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
         startButton.keyEquivalent = "\r"
         startButton.font = .systemFont(ofSize: 14, weight: .semibold)
         startButton.widthAnchor.constraint(equalToConstant: 140).isActive = true
+        startButton.setAccessibilityLabel("开始或停止屏幕翻译")
         buttons.addArrangedSubview(startButton)
 
         let permission = NSButton(title: "屏幕录制权限…", target: self, action: #selector(openPermission))
         permission.bezelStyle = .rounded
+        permission.setAccessibilityLabel("打开屏幕录制权限设置")
         buttons.addArrangedSubview(permission)
         stack.addArrangedSubview(buttons)
 
         let packButton = NSButton(title: "准备翻译语言包…", target: self, action: #selector(openLanguagePack))
         packButton.bezelStyle = .rounded
+        packButton.setAccessibilityLabel("准备 Apple 离线翻译语言包")
         stack.addArrangedSubview(packButton)
 
-        filterModePopup = makePopup(AppFilterMode.allCases.map { $0.name }, action: #selector(filterModeChanged))
+        filterModePopup = makePopup(AppFilterMode.allCases.map { $0.name }, action: #selector(filterModeChanged), label: "软件范围模式")
         stack.addArrangedSubview(row("软件范围", filterModePopup))
 
         excludeButton = NSButton(title: "选择不翻译的软件…", target: self, action: #selector(openExcludeApps))
@@ -237,6 +300,26 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
         keyboardLabel.textColor = .systemOrange
         stack.addArrangedSubview(keyboardLabel)
 
+        let tools = NSStackView()
+        tools.orientation = .horizontal
+        tools.spacing = 8
+        let glossaryButton = NSButton(title: "术语库…", target: self, action: #selector(openGlossary))
+        glossaryButton.bezelStyle = .rounded
+        glossaryButton.toolTip = "管理用户自定义术语（优先于词表和模型输出）"
+        glossaryButton.setAccessibilityLabel("打开自定义术语库")
+        tools.addArrangedSubview(glossaryButton)
+        let memoryButton = NSButton(title: "翻译记忆…", target: self, action: #selector(openMemory))
+        memoryButton.bezelStyle = .rounded
+        memoryButton.toolTip = "查看、导出、导入或清空本机翻译记忆"
+        memoryButton.setAccessibilityLabel("打开翻译记忆管理")
+        tools.addArrangedSubview(memoryButton)
+        let diagButton = NSButton(title: "导出诊断…", target: self, action: #selector(exportDiagnostics))
+        diagButton.bezelStyle = .rounded
+        diagButton.toolTip = "导出脱敏诊断信息（不含截图）"
+        diagButton.setAccessibilityLabel("导出脱敏诊断信息")
+        tools.addArrangedSubview(diagButton)
+        stack.addArrangedSubview(tools)
+
         let footer = NSTextField(wrappingLabelWithString: "首次使用需在系统弹窗中允许“屏幕录制”。\n语言和引擎也可能出现在菜单栏图标里；若图标被刘海挡住，点 Dock 图标即可回到这个窗口。")
         footer.font = .systemFont(ofSize: 11)
         footer.textColor = .secondaryLabelColor
@@ -246,7 +329,7 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
         window = panel
     }
 
-    private func makePopup(_ titles: [String], action: Selector) -> NSPopUpButton {
+    private func makePopup(_ titles: [String], action: Selector, label: String) -> NSPopUpButton {
         let popup = NSPopUpButton(frame: .zero, pullsDown: false)
         popup.addItems(withTitles: titles)
         popup.target = self
@@ -255,6 +338,7 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
         popup.isBordered = true
         popup.widthAnchor.constraint(equalToConstant: 250).isActive = true
         popup.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        popup.setAccessibilityLabel(label)
         return popup
     }
 
@@ -308,7 +392,23 @@ final class ControlWindowController: NSObject, NSWindowDelegate {
 
     @objc private func paragraphChanged() { onParagraph?(paragraphCheckbox.state == .on) }
 
+    @objc private func captureScopeChanged() {
+        let index = captureScopePopup.indexOfSelectedItem
+        guard CaptureScope.allCases.indices.contains(index) else { return }
+        onCaptureScope?(CaptureScope.allCases[index])
+    }
+
+    @objc private func fallbackLocalChanged() { onFallbackLocal?(fallbackLocalCheckbox.state == .on) }
+
+    @objc private func fallbackOnlineChanged() { onFallbackOnline?(fallbackOnlineCheckbox.state == .on) }
+
     @objc private func openLocalAISettings() { onLocalAISettings?() }
+
+    @objc private func openGlossary() { onGlossary?() }
+
+    @objc private func openMemory() { onMemory?() }
+
+    @objc private func exportDiagnostics() { onDiagnostics?() }
 
     @objc private func openPermission() { onPermission?() }
 

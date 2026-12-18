@@ -35,9 +35,11 @@ enum STLog {
     static let enabled = diagnosticFlagEnabled("ST_LOG")
     private static let queue = DispatchQueue(label: "com.merryhong.screentranslator.log")
     private static let maxBytes = 5 * 1024 * 1024
+    /// 日志目录检查只做一次，避免 0.1 秒扫描时每行日志都做 createDirectory + setAttributes。
+    private static let logDirectory: URL? = DiagnosticPaths.ensureDirectory()
 
     static func log(_ message: String) {
-        guard enabled, let dir = DiagnosticPaths.ensureDirectory() else { return }
+        guard enabled, let dir = logDirectory else { return }
         let stamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
         queue.async {
             let url = dir.appendingPathComponent("ScreenLingo.log")

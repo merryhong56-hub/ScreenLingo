@@ -135,6 +135,11 @@ struct LocalAIConfig: Equatable {
     var apiKey: String
     var temperature: Double
     var maxTokens: Int
+    /// 参与 prompt 的近期上下文是否开启；同时用于缓存签名。
+    var contextEnabled: Bool = false
+    /// Opaque revision changes when the credential changes; the API key itself is never
+    /// embedded in cache keys or logs.
+    var apiKeyRevision: String = ""
 
     static let defaultEndpoint = "http://127.0.0.1:1235/v1"
     static let defaultModel = "qwen2.5-1.5b-instruct"
@@ -144,38 +149,130 @@ struct LocalAIConfig: Equatable {
                       model: defaultModel,
                       apiKey: "",
                       temperature: 0.1,
-                      maxTokens: 800)
+                      maxTokens: 800,
+                      contextEnabled: false)
     }
 
-    /// 端点规范化：允许用户只填 http://host:port 或 .../v1。
+    var host: String? {
+        chatCompletionsURL?.host?.lowercased()
+    }
+
+    /// 只有回环地址才默认视为“文字不离开本机”。
+    var isLoopback: Bool {
+        guard let rawHost = host else { return false }
+        let normalized = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
+        if normalized == "localhost" || normalized.hasSuffix(".localhost") || normalized == "::1" {
+            return true
+        }
+        // The complete 127.0.0.0/8 range is IPv4 loopback, not only 127.0.0.1.
+        let octets = normalized.split(separator: ".")
+        if octets.count == 4,
+           octets[0] == "127",
+           octets.dropFirst().allSatisfy({ part in
+               guard let value = Int(part) else { return false }
+               return (0...255).contains(value)
+           }) {
+            return true
+        }
+        return false
+    }
+
+    /// Consent is bound to the normalized request endpoint (scheme/host/port/path),
+    /// not only the host. Changing service port or API path requires fresh consent.
+    var remoteConsentIdentity: String? {
+        guard let url = chatCompletionsURL,
+              let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased(),
+              ["http", "https"].contains(scheme) else { return nil }
+        var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        components?.scheme = scheme
+        components?.host = host
+        // Endpoint query/user-info may contain tokens; they are not needed to identify
+        // the destination consent scope and must not be copied into UserDefaults.
+        components?.user = nil
+        components?.password = nil
+        components?.query = nil
+        components?.fragment = nil
+        return components?.string
+    }
+
+    var isPlainHTTP: Bool {
+        chatCompletionsURL?.scheme?.lowercased() == "http"
+    }
+
+    /// 规范化基础地址：允许 http://host:port、.../v1、.../v1/chat/completions；
+    /// 用 URLComponents 拼路径，保留 query（如 api-version）且不把 query 拼进路径。
+    private var openAIBaseComponents: URLComponents? {
+        let raw = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty,
+              var components = URLComponents(string: raw),
+              let scheme = components.scheme?.lowercased(),
+              ["http", "https"].contains(scheme),
+              components.host != nil else { return nil }
+        var path = components.path
+        while path.hasSuffix("/") { path.removeLast() }
+        for suffix in ["/chat/completions", "/models"] where path.hasSuffix(suffix) {
+            path = String(path.dropLast(suffix.count))
+        }
+        if path.hasSuffix("/v1") {
+            components.path = path
+        } else if path.isEmpty {
+            components.path = "/v1"
+        } else {
+            components.path = path + "/v1"
+        }
+        return components
+    }
+
+    /// 端点规范化：允许用户只填 http://host:port 或 .../v1；保留原有 query。
     var chatCompletionsURL: URL? {
-        var base = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !base.isEmpty else { return nil }
-        if base.hasSuffix("/") { base.removeLast() }
-        if base.hasSuffix("/chat/completions") {
-            return URL(string: base)
-        }
-        if base.hasSuffix("/v1") {
-            return URL(string: base + "/chat/completions")
-        }
-        return URL(string: base + "/v1/chat/completions")
+        guard var components = openAIBaseComponents else { return nil }
+        components.path += "/chat/completions"
+        return components.url
     }
 
     var modelsURL: URL? {
-        var base = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !base.isEmpty else { return nil }
-        if base.hasSuffix("/") { base.removeLast() }
-        if base.hasSuffix("/v1") {
-            return URL(string: base + "/models")
-        }
-        if base.contains("/v1/") {
-            guard let range = base.range(of: "/v1/") else { return nil }
-            return URL(string: String(base[..<range.upperBound]) + "models")
-        }
-        return URL(string: base + "/v1/models")
+        guard var components = openAIBaseComponents else { return nil }
+        components.path += "/models"
+        return components.url
     }
 
-    var cacheSignature: String { "\(endpoint)|\(model)" }
+    private static func stableDigest(_ text: String) -> String {
+        var hash: UInt64 = 1469598103934665603
+        for byte in text.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 1099511628211
+        }
+        return String(hash, radix: 16)
+    }
+
+    /// 影响译文结果的配置必须进入缓存 key；凭据只使用随机 revision，不暴露密钥本身。
+    /// endpoint 的 userinfo/query 不写入缓存签名，只保留 query 的不可逆短摘要。
+    var cacheSignature: String {
+        let temp = String(format: "%.3f", temperature)
+        let auth: String
+        if apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            auth = "none"
+        } else {
+            auth = "set-\(apiKeyRevision.isEmpty ? "legacy" : apiKeyRevision)"
+        }
+        let ctx = contextEnabled ? "ctx=1" : "ctx=0"
+        var safeEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        if var components = URLComponents(string: safeEndpoint) {
+            components.user = nil
+            components.password = nil
+            components.query = nil
+            components.fragment = nil
+            safeEndpoint = components.string ?? ""
+        } else if let queryStart = safeEndpoint.firstIndex(of: "?") {
+            safeEndpoint = String(safeEndpoint[..<queryStart])
+        }
+        let identity = remoteConsentIdentity ?? safeEndpoint
+        let query = URLComponents(string: endpoint.trimmingCharacters(in: .whitespacesAndNewlines))?
+            .percentEncodedQuery ?? ""
+        let queryTag = query.isEmpty ? "" : "|q=\(Self.stableDigest(query))"
+        return "\(identity)\(queryTag)|\(model)|t=\(temp)|m=\(maxTokens)|\(ctx)|auth=\(auth)"
+    }
 }
 
 /// 软件列表的两种筛选方式：黑名单（不翻译勾选的应用）或白名单（只翻译勾选的应用）。
@@ -198,12 +295,40 @@ enum AppFilterMode: String, CaseIterable {
     }
 }
 
+/// 捕获/翻译范围：整屏，或只翻译当前最前面的普通窗口。
+enum CaptureScope: String, CaseIterable {
+    case fullScreen
+    case frontWindow
+
+    var name: String {
+        switch self {
+        case .fullScreen: return "整屏"
+        case .frontWindow: return "仅当前活动窗口"
+        }
+    }
+}
+
+enum APIKeySaveOutcome {
+    case deleted
+    case keychain
+    case plaintextFallback
+    /// 读取 Keychain 失败时，空输入不覆盖/删除原 Key。
+    case preservedAfterReadFailure
+}
+
 final class Settings {
     static let shared = Settings()
 
     /// 菜单里可选的刷新间隔；0.1 秒是允许的最小值
     static let intervalOptions: [Double] = [0.1, 0.2, 0.4, 0.6, 0.8, 1.2, 2.0, 3.0]
     private let defaults = UserDefaults.standard
+
+    // API Key 只在启动后第一次访问时同步读一次 Keychain；之后全部走内存缓存，
+    // 避免 0.1 秒扫描在主线程反复触发 Keychain IPC。
+    private var cachedLocalAIKey: String = ""
+    private var localAIKeyCacheLoaded = false
+    private var localAIKeyInPlaintextPreferences = false
+    private(set) var localAIAPIKeyReadFailed = false
 
     private enum Key {
         static let source = "sourceLanguage"
@@ -226,6 +351,11 @@ final class Settings {
         static let localAITemperature = "localAITemperature"
         static let localAIMaxTokens = "localAIMaxTokens"
         static let localAIContext = "localAIContextEnabled"
+        static let localAIRemoteConsentIdentity = "localAIRemoteConsentIdentity"
+        static let localAIKeyRevision = "localAIKeyRevision"
+        static let fallbackToLocal = "fallbackToLocalEnabled"
+        static let fallbackToOnline = "fallbackToOnlineEnabled"
+        static let captureScope = "captureScope"
         static let filterDefaultsVersion = "filterDefaultsVersion"
         static let filterDefaultsInitialized = "filterDefaultsInitialized"
     }
@@ -315,9 +445,130 @@ final class Settings {
         set { defaults.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Key.localAIModel) }
     }
 
+    private func loadLocalAIAPIKeyIfNeeded() {
+        guard !localAIKeyCacheLoaded else { return }
+        localAIKeyCacheLoaded = true
+        let legacy = defaults.string(forKey: Key.localAIAPIKey) ?? ""
+        switch KeychainStore.readResult(account: "localAIAPIKey") {
+        case .found(let stored):
+            cachedLocalAIKey = stored
+            localAIKeyInPlaintextPreferences = false
+            localAIAPIKeyReadFailed = false
+            // Keychain 已有值：若旧版 UserDefaults 还有明文副本，迁移只做一次清理。
+            if !legacy.isEmpty {
+                defaults.removeObject(forKey: Key.localAIAPIKey)
+            }
+        case .notFound:
+            localAIAPIKeyReadFailed = false
+            if !legacy.isEmpty {
+                if KeychainStore.write(legacy, account: "localAIAPIKey") {
+                    cachedLocalAIKey = legacy
+                    localAIKeyInPlaintextPreferences = false
+                    defaults.removeObject(forKey: Key.localAIAPIKey)
+                    if defaults.string(forKey: Key.localAIKeyRevision) == nil {
+                        defaults.set(UUID().uuidString, forKey: Key.localAIKeyRevision)
+                    }
+                } else {
+                    STLog.log("keychain migration unavailable; legacy API key remains in UserDefaults")
+                    cachedLocalAIKey = legacy
+                    localAIKeyInPlaintextPreferences = true
+                }
+            } else {
+                cachedLocalAIKey = ""
+                localAIKeyInPlaintextPreferences = false
+            }
+        case .failed(let status):
+            // 读取失败不能当成“没有设置”：优先保留旧版明文副本供本次使用，
+            // 但绝不因为一次读取失败就写空值覆盖 Keychain。
+            localAIAPIKeyReadFailed = true
+            if !legacy.isEmpty {
+                cachedLocalAIKey = legacy
+                localAIKeyInPlaintextPreferences = true
+            } else {
+                cachedLocalAIKey = ""
+                localAIKeyInPlaintextPreferences = false
+            }
+            STLog.log("keychain read failed (\(status)); cached API key not overwritten")
+        }
+    }
+
     var localAIAPIKey: String {
-        get { defaults.string(forKey: Key.localAIAPIKey) ?? "" }
-        set { defaults.set(newValue, forKey: Key.localAIAPIKey) }
+        get {
+            loadLocalAIAPIKeyIfNeeded()
+            return cachedLocalAIKey
+        }
+        set { _ = saveLocalAIAPIKey(newValue) }
+    }
+
+    /// 写入 Keychain；若 Keychain 不可用，为兼容旧系统仍保留本机偏好设置兜底。
+    @discardableResult
+    func saveLocalAIAPIKey(_ newValue: String) -> APIKeySaveOutcome {
+        loadLocalAIAPIKeyIfNeeded()
+        let value = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.isEmpty {
+            if localAIAPIKeyReadFailed {
+                STLog.log("skip deleting API key: previous Keychain read failed")
+                return .preservedAfterReadFailure
+            }
+            let deleted = KeychainStore.delete(account: "localAIAPIKey")
+            defaults.removeObject(forKey: Key.localAIAPIKey)
+            defaults.removeObject(forKey: Key.localAIKeyRevision)
+            if deleted {
+                cachedLocalAIKey = ""
+                localAIKeyInPlaintextPreferences = false
+                return .deleted
+            }
+            // 删除失败时仍保留内存中的值，避免界面误以为已清空。
+            return .preservedAfterReadFailure
+        }
+        let previous = cachedLocalAIKey
+        let changed = previous != value
+        if KeychainStore.write(value, account: "localAIAPIKey") {
+            cachedLocalAIKey = value
+            localAIKeyInPlaintextPreferences = false
+            localAIAPIKeyReadFailed = false
+            defaults.removeObject(forKey: Key.localAIAPIKey)
+            if changed || defaults.string(forKey: Key.localAIKeyRevision) == nil {
+                defaults.set(UUID().uuidString, forKey: Key.localAIKeyRevision)
+            }
+            return .keychain
+        }
+        STLog.log("keychain unavailable, API key falls back to UserDefaults")
+        cachedLocalAIKey = value
+        localAIKeyInPlaintextPreferences = true
+        defaults.set(value, forKey: Key.localAIAPIKey)
+        if changed || defaults.string(forKey: Key.localAIKeyRevision) == nil {
+            defaults.set(UUID().uuidString, forKey: Key.localAIKeyRevision)
+        }
+        return .plaintextFallback
+    }
+
+    var localAIAPIKeyStorageDescription: String {
+        loadLocalAIAPIKeyIfNeeded()
+        if localAIAPIKeyReadFailed {
+            return cachedLocalAIKey.isEmpty ? "Keychain 读取失败（保留原值）" : "Keychain 读取失败，使用本机明文备用值"
+        }
+        if localAIKeyInPlaintextPreferences {
+            return "本机偏好设置（明文兜底）"
+        }
+        if !cachedLocalAIKey.isEmpty { return "macOS Keychain" }
+        return "未设置"
+    }
+
+    var localAIAPIKeyRevision: String {
+        defaults.string(forKey: Key.localAIKeyRevision) ?? ""
+    }
+
+    /// 同意绑定到具体请求 endpoint；端口、协议或 API 路径变化会重新确认。
+    var localAIRemoteConsentIdentity: String? {
+        get { defaults.string(forKey: Key.localAIRemoteConsentIdentity) }
+        set {
+            if let newValue, !newValue.isEmpty {
+                defaults.set(newValue, forKey: Key.localAIRemoteConsentIdentity)
+            } else {
+                defaults.removeObject(forKey: Key.localAIRemoteConsentIdentity)
+            }
+        }
     }
 
     var localAITemperature: Double {
@@ -338,7 +589,8 @@ final class Settings {
 
     var localAIContextEnabled: Bool {
         get {
-            if defaults.object(forKey: Key.localAIContext) == nil { return true }
+            // 默认关闭上下文，避免初次启用时把额外屏幕文字随请求发送。
+            if defaults.object(forKey: Key.localAIContext) == nil { return false }
             return defaults.bool(forKey: Key.localAIContext)
         }
         set { defaults.set(newValue, forKey: Key.localAIContext) }
@@ -346,10 +598,12 @@ final class Settings {
 
     var localAIConfig: LocalAIConfig {
         LocalAIConfig(endpoint: localAIEndpoint,
-                       model: localAIModel,
-                       apiKey: localAIAPIKey,
-                       temperature: localAITemperature,
-                       maxTokens: localAIMaxTokens)
+                      model: localAIModel,
+                      apiKey: localAIAPIKey,
+                      temperature: localAITemperature,
+                      maxTokens: localAIMaxTokens,
+                      contextEnabled: localAIContextEnabled,
+                      apiKeyRevision: localAIAPIKeyRevision)
     }
 
     /// 软件筛选方式。旧版本的 excludedApps 默认按黑名单解释，升级后行为不变。
@@ -468,6 +722,30 @@ final class Settings {
     var onlineConsentGiven: Bool {
         get { defaults.bool(forKey: Key.onlineConsent) }
         set { defaults.set(newValue, forKey: Key.onlineConsent) }
+    }
+
+    /// 主引擎失败/部分缺行时，是否允许回退到 Apple 本地离线翻译。默认开启，不上传文字。
+    var fallbackToLocalEnabled: Bool {
+        get {
+            if defaults.object(forKey: Key.fallbackToLocal) == nil { return true }
+            return defaults.bool(forKey: Key.fallbackToLocal)
+        }
+        set { defaults.set(newValue, forKey: Key.fallbackToLocal) }
+    }
+
+    /// 是否允许回退到在线 MyMemory。默认关闭；且必须已有在线翻译同意。
+    var fallbackToOnlineEnabled: Bool {
+        get { defaults.bool(forKey: Key.fallbackToOnline) }
+        set { defaults.set(newValue, forKey: Key.fallbackToOnline) }
+    }
+
+    var captureScope: CaptureScope {
+        get {
+            if let raw = defaults.string(forKey: Key.captureScope),
+               let value = CaptureScope(rawValue: raw) { return value }
+            return .fullScreen
+        }
+        set { defaults.set(newValue.rawValue, forKey: Key.captureScope) }
     }
 
     var pairDescription: String {

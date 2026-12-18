@@ -87,7 +87,9 @@ final class OverlayView: NSView {
             let dw = abs(currentRect.width - block.rect.width)
             let dh = abs(currentRect.height - block.rect.height)
             let df = abs(currentFont - block.fontSize)
-            if dx < epsilon && dy < epsilon && dw < epsilon && dh < epsilon && df < 0.8 {
+            let colorsChanged = !currentBackground.isEqual(block.backgroundColor) ||
+                !currentColor.isEqual(block.textColor)
+            if dx < epsilon && dy < epsilon && dw < epsilon && dh < epsilon && df < 0.8 && !colorsChanged {
                 targetRect = currentRect
                 targetFont = currentFont
                 targetBackground = currentBackground

@@ -1,3 +1,168 @@
+## 1.4.3 / build 20 — 2026-12-18 (audit fixes)
+
+### P1
+
+- **Retry no longer deletes persistent translation memory**: `retryTranslation()` only clears the in-memory translation cache, recent context and failure state, then restarts scanning; it no longer calls the `translationMemory.clear()` path. The control-window tooltip says so explicitly.
+- **Keychain read caching and delete protection**: new `KeychainReadResult` / `readResult` distinguishes `found / notFound / failed`; the API key is read once on first access and cached, so 0.1 s scans no longer hit Keychain synchronously. On read failure the legacy plaintext fallback is kept and saving an empty field returns `preservedAfterReadFailure` instead of deleting the key; the settings window shows an orange hint and outcome-specific save messages.
+- **Endpoint construction and cache signatures**: `chatCompletionsURL` / `modelsURL` use `URLComponents`, preserving query (e.g. Azure `api-version`) and request userinfo while supporting `host`, `host/v1`, `host/v1/chat/completions` and custom prefixes. `cacheSignature` strips userinfo/query and keeps only an FNV digest of the query, so credentials never enter persistent memory keys or exported JSON.
+- **Import safety**: 20 MB limit for translation-memory imports and 5 MB for glossary imports; replace-import of translation memory asks for confirmation with filename and current count; imports return `added / updated / skipped / effective` and the UI reports real counts.
+
+### P2
+
+- Scan queue: `prefetched` is consumed after the `!busy` guard; a front window becoming `nil` also clears the overlay; the stability gate stops forcing rescans after 4 consecutive pending rounds per display.
+- Status and signatures: partial-failure status includes the fallback note; `localAIConfig` and context setting are snapshotted per scan; cache misses also check fallback-engine persistent tags.
+- Translation memory: `flushAsync` debounces 0.8 s; merge import refreshes overridden keys to most-recent order; language codes unified as `KnownTargetCodes`; saving Local AI settings purges entries with stale signatures.
+- Local AI: `probe` falls back to a direct chat test when `/models` returns 404/405 or an empty list; `reasoning_effort` is sent only for reasoning models and retried once without it on a matching 400; batch 400/413/422 errors also fall back per line; `looksLikeProperName` no longer treats CANCEL/SAVE/NEXT/DONE or “Version 2” as proper names; settings validate a non-empty model, fetching models no longer overwrites current input, and test/fetch do not persist remote consent (only Save does).
+- Glossary: `"*"` and `""` normalized to `""`, updates preserve enabled state, import dedupes and validates `version == 1`, terms shorter than 4 characters match whole lines only, longer substring matches use ASCII word boundaries, full-width/case folding, save failures are surfaced, and unreadable files are renamed to `glossary.corrupt-*.json` first.
+- Diagnostics/other: redacts JSON-quoted keys and URL userinfo; wording changed to “no screenshots or API keys; the log tail may contain brief model-response snippets”; Translator cache parameters unified and canceled online slots returned; language-pack menu item always enabled; `DebugLog` directory check cached; windows center only on first show.
+- Release ZIPs exclude `__MACOSX/` and `.DS_Store`.
+
+### Verification
+
+- All four `Tools/RunSelfTests.sh` suites PASS: new `SettingsSelfTest` (query/userinfo endpoints, redacted cache signatures, consent identity, proper-name classification, language-code consistency) and expanded `PipelineSelfTest` (full-width folding, short-term hints, wildcard dedupe, version rejection, import counts, memory merge ordering, JSON/URL redaction).
+- `./build.sh` 0 errors / 0 warnings, `codesign --verify --deep --strict` passes; Info.plist is 1.4.3 / build 20.
+- Build 20 has not re-run UI automation or real screen regression; use the 12-step checklist in `docs/Release-1.4.3.md` after re-granting permissions.
+
+## 1.4.3 / build 19 — 2026-12-18 (initial)
+
+### Latest-frame-first single-flight queue
+
+- When a scan is busy, timer ticks are coalesced into `queuedScan` instead of being dropped. A probe captures the newest frame every 0.2–0.5 s and compares it with the in-flight frame's thumbnail.
+- Preemption happens only when the hash differs and at least 6% of thumbnail pixels changed, or when the display set/protection signature changes. The app bumps the generation, cancels the old task, clears the old overlay/state and rescans immediately with the prefetched frame.
+- `scanAttemptID` isolates probe callbacks from newer scan attempts so an old probe cannot preempt a scan that just started; coalesced ticks trigger a follow-up scan when the current task ends.
+
+### Custom glossary
+
+- New `CustomGlossary.swift` and “Glossary…” window: add/update, delete, enable/disable per target language or all languages, JSON import (merge/update) and export.
+- Whole-line matching ignores case, extra whitespace and trailing ellipsis/colon; language-specific entries override wildcard entries; a hit overrides built-in glossary/model output and bypasses translation caches.
+- Local AI receives up to 12 matched terms as a `Mandatory user glossary` prompt; the local AI runtime cache key includes a glossary fingerprint.
+- Stored at `~/Library/Application Support/ScreenLingo/glossary.json`, up to 2000 entries, directory `0700`, file `0600`, atomic writes.
+
+### Translation memory management UI and data safety
+
+- New “Translation Memory…” window shows the latest 300 records (engine, language pair, source, translation) and supports JSON export, merge import, replace import and confirmed clear; cache is synchronized after import/clear.
+- `TranslationMemoryStore` adds record parsing (localAI engine tags and source containing `|`), import/export and recent-record helpers.
+- Fix: changing app scope (include/exclude mode or selected apps) and the new capture scope no longer clear translation memory; only the current screen state resets. User data can only be deleted explicitly via “Clear All” in the memory window.
+
+### Optional fallback chain and privacy guard
+
+- On batch failure, lines are retried individually; remaining missing lines follow the fallback chain. Local AI/online primaries may fall back to Apple on-device; online fallback requires both the switch and explicit consent and never uploads silently.
+- Status shows “fallback: …”; each engine's results are stored under its own cache/memory key.
+- Fix: the online fallback checkbox is no longer disabled before consent; ticking it shows a confirmation dialog.
+
+### Capture scope
+
+- New `CaptureScope` setting, control-window popup and menu submenu.
+- “Front window only” allows only the globally frontmost non-own normal window on its display; other windows, the desktop and other displays are excluded, while the app's own windows stay protected.
+
+### Local AI settings
+
+- Presets for Bionic (`127.0.0.1:1235`), LM Studio (`127.0.0.1:1234`) and Ollama (`127.0.0.1:11434`).
+- Live endpoint hint (loopback / remote plain-HTTP / invalid) and window title changes with the endpoint.
+- “Fetch model list” reads the server's `/models`, deduplicates and sorts, and fills the model popup; failures show the server/error state.
+
+### Redacted diagnostics export
+
+- New `DiagnosticRedactor` and “Export Diagnostics…”: report includes version, OS, displays, running/permission state, key settings, memory/glossary counts and the last 200 log lines.
+- Redacts Bearer tokens, `sk-…`, api_key/token/password/secret, Authorization headers and the user home directory; contains no screenshots, OCR text or API keys; written with `0600` permissions.
+
+### Control window and accessibility
+
+- Control window now uses a scroll view and is resizable (min 430×480), with capture scope, fallback checkboxes and glossary/memory/diagnostics buttons.
+- VoiceOver labels/help added for key controls, status, tables and dialogs.
+
+### Verification
+
+- All three `Tools/RunSelfTests.sh` suites PASS: scan-state policy; persistent cache (2205 entries reload, FIFO, 0600, clear, flush order); 1.4.3 pipeline policy (consent guard, preemption threshold, wildcard/specific glossary priority, 0600, import/export, memory parsing with `|`, diagnostics redaction).
+- `./build.sh` compiled cleanly on macOS 27.2.1 (26B131) arm64 with 0 errors / 0 warnings; ad-hoc signature verifies.
+- UI automation checked the control window (scroll view, enabled fallback checkbox), glossary add/delete, translation memory (1257 entries), Local AI settings and diagnostic export content/permissions; user memory and preferences were restored afterwards.
+- Screen Recording and Accessibility are not granted for the ad-hoc rebuild yet, so real capture→OCR→translation→overlay, latest-frame preemption, fallback chain and front-window filtering still need re-authorization and the checklist in `docs/Release-1.4.3.md`.
+
+## 1.4.2 — 2026-12-13 (source repair draft)
+
+### P0 scan state machine
+
+- Adds an independent `needsRecheck` state. Any OCR result still pending forces the next scan to re-run OCR, regardless of hash or thumbnail changes; pending lines on a static screen can no longer be skipped forever.
+- Splits UI commit decisions into `discard / clearCurrent / apply`. Cancelled, paused or stale-generation callbacks cannot clear a newer overlay; only a current-generation callback blocked by secure input, blocking system UI or lock screen clears current state.
+- Resets stability candidates, screen state and recent context on stability-setting changes, app/window transitions, lock/pause/wake, display hot-plug, secure input and capture failures.
+- Secure-input and system-security-window checks now run before the `busy` guard; timer checks can cancel the active generation during translation so later batches do not continue sending screen text. An in-flight request already delivered to a remote service cannot be guaranteed retractable.
+
+### Cache, context and endpoint privacy
+
+- Local AI context is off by default; context is isolated by app/window/source/target/engine and kept in recent input order. Context-dependent translations bypass the cross-launch persistent cache.
+- API keys use Keychain where available; legacy UserDefaults keys are migrated when possible. The UI warns when Keychain failure forces plaintext local-preferences fallback.
+- Remote endpoint consent is bound to scheme, host, port and API path; connection tests also require consent. Loopback recognition includes IPv4 127/8, IPv6 ::1 and localhost subdomains.
+- Synchronous translation-memory flushes now use the same serial I/O queue as async writes, preventing an older queued snapshot from overwriting the latest exit-time snapshot.
+
+### Release checks
+
+- Adds pure `ScanStatePolicy` and `ScanStateSelfTest` for static-frame pending rechecks, unchanged-frame skipping, protection changes and stale-generation isolation.
+- Extends `CacheSelfTest` for FIFO trim, reload, 0600 permissions, clear persistence and async/sync flush ordering.
+- `build.sh` runs self-tests, then compiles/signs into a temporary bundle and replaces the previous app only after success. An explicit user stop resets the status label instead of retaining an old orange partial-failure message. README, English README, install guide and Info.plist are synchronized to 1.4.2 / build 18. Complex table recognition remains heuristic and cannot guarantee that every table layout stays unmerged.
+
+### Verification and limits
+
+- `Tools/RunSelfTests.sh`: scan-state tests PASS; cache tests PASS (2205 entries reloaded consistently, FIFO trim, 0600 permissions, clear persistence and latest flush wins).
+- `swiftc -parse Sources/*.swift`: PASS.
+- This execution environment is Linux and cannot use the macOS 26 AppKit, Vision, ScreenCaptureKit, Translation or Security SDKs. No 1.4.2 app, DMG or installer ZIP was generated, and real three-engine, lock/wake, secure-input, multi-display and TCC regressions were not performed.
+- Build on the target Mac with `./build.sh`, then complete the device checklist in `docs/Release-1.4.2.md`.
+
+## 1.4.1 — 2026-12-13
+
+### Scope
+
+A separate fix copy based on 1.4.0 / build 16, keeping the original 1.4.0 intact. Focus: scan state machine, Local AI recursion/cancellation, context isolation, Keychain, paragraph over-merge, cache identity and release consistency.
+
+### P0 state machine
+
+- When the stability gate is still pending after the second frame, the stored hash remains 0 instead of the real hash, so unstable lines are re-OCR'd and eventually translated.
+- Final UI guard failure now clears `screenStates`, `stabilityFollowups`, `stabilityGate` and recent context. Transient secure input, system dialogs or lock-screen recovery no longer leave a stale hash that suppresses rescanning.
+- App, window, display, source, target and engine changes reset stability and context; display hot-plug also resets front-window state.
+
+### Local AI and privacy
+
+- `LocalAIClient` separates batch and single-line paths; a single line retries at most once and never re-enters batch fallback recursively.
+- Cancellation is checked before chunks, single retries and HTTP requests; cancellation is no longer swallowed by `try?` and followed by more uploads.
+- `max_tokens` respects the user cap instead of using `max()` as a minimum.
+- Explicit dictionary writes replace `Dictionary(uniqueKeysWithValues:)`, avoiding a duplicate-key crash.
+- Context is keyed by `bundleID + windowID + source + target + engine`; it is cleared on app/window/language/engine change, stop and cache clear.
+- The Local AI context switch is exposed in settings, explains that up to 6 recent lines are sent, and context-dependent translations skip the cross-launch persistent cache.
+- API keys move to the macOS Keychain, with migration of 1.4.0 UserDefaults keys; fallback is used only when Keychain fails and is logged.
+- Non-loopback endpoints require explicit consent on save and on engine activation; the dialog explains OCR text, recent context and API key egress, and flags plain HTTP.
+- Local AI cache identity includes temperature, max tokens, context switch, key presence and a version prefix.
+- Suspicious-line detection now targets only punctuation/case echoes and obvious English explanations; product names such as GitHub, iPhone 15 and API abbreviations may remain unchanged.
+
+### OCR, paragraphs and overlay
+
+- Paragraph merge adds list/number marker checks, left-edge alignment and sentence-ending punctuation followed by a capital; geometrically close but semantically uncertain lines are not merged.
+- `FocusProtector` cache includes the input frame; moving, resizing or scrolling no longer protects a stale rect.
+- The language-pack window detaches the old delegate before closing, so `windowWillClose` cannot clear the new `onReady`; its close button closes its own window.
+- Overlay `retarget` includes background and text colour changes in the epsilon test.
+
+### Cache and termination
+
+- Translation memory file version 2 persists insertion `order`; version 1 files load compatibly, FIFO survives restart, and directory/file permissions are re-tightened to 0700/0600.
+- MyMemory 429 returns successful partial results and sets cooldown; only an empty result throws the cooldown error.
+- In-memory translation cache is capped at 6000 entries and falls back to the disk memory set.
+- `applicationWillTerminate` performs a synchronous `translationMemory.flush()`.
+
+### Docs and release
+
+- Version is 1.4.1 / build 17; README, CHANGELOG, install guide and release notes are synchronized.
+- `ST_DUMP` documentation points to the actual `~/Library/Logs/ScreenLingo/capture-<displayID>.png`.
+- Release ZIP uses `ditto --norsrc --noextattr` / `zip -r -X` to avoid `__MACOSX` resource forks.
+- Build links `-framework Security`.
+
+### Verification
+
+- `swiftc -parse Sources/*.swift` passes; `build.sh` compiles with 0 errors and 0 warnings.
+- `CacheSelfTest`: `entries=2204 reload=2204 permissions=0600 clear=empty`.
+- Keychain write/read/delete passes.
+- Local AI 12-line batch passes, including chunking, short labels and GitHub / iPhone 15 preservation.
+- A mock endpoint that always returns an explanation plus a translation receives only 3 requests and returns without recursion.
+- 1.4.1 installed at `/Applications/ScreenLingo.app`; a real Safari test page shows Chinese in-place overlays while GitHub and iPhone 15 remain unchanged.
+- Still recommended: 30-paragraph full-page, secure input, online 429, lock/wake and multi-display hot-plug regression on the target Mac.
+
 ## 1.4.0 — 2026-12-13
 
 ### Three engines

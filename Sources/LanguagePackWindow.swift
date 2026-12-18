@@ -8,6 +8,7 @@ struct LanguagePackView: View {
     let sourceName: String
     let targetName: String
     let onReady: (() -> Void)?
+    let onClose: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -28,7 +29,7 @@ struct LanguagePackView: View {
                 }
                 Spacer()
                 Button("关闭") {
-                    NSApp.keyWindow?.close()
+                    onClose()
                 }
             }
         }
@@ -69,7 +70,6 @@ final class LanguagePackWindowController: NSObject, NSWindowDelegate {
         let pair = "\(source.rawValue)|\(target.rawValue)"
         if source == .auto, target == .auto { return }
         self.onReady = onReady
-
         if let window, currentPair == pair {
             // 同一语言对再次打开时，不能只把旧窗口叫到前面：旧的 SwiftUI 视图
             // 捕获的是上一次的 onReady，translationTask 也可能已经结束。
@@ -82,9 +82,14 @@ final class LanguagePackWindowController: NSObject, NSWindowDelegate {
         }
         // 语言对发生变化时不能复用旧的 SwiftUI 视图：.translationTask 捕获的是
         // 构建时的 source/target，复用会出现“准备旧语言包却提示已就绪”。
-        window?.close()
+        if let oldWindow = window {
+            // 先断开 delegate，避免 close() 同步触发 windowWillClose 把新 onReady 清空。
+            oldWindow.delegate = nil
+            oldWindow.close()
+        }
         window = nil
         currentPair = pair
+        self.onReady = onReady
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 300),
                               styleMask: [.titled, .closable],
                               backing: .buffered,
@@ -108,10 +113,12 @@ final class LanguagePackWindowController: NSObject, NSWindowDelegate {
                                 targetLocale: target.locale,
                                 sourceName: displaySourceName,
                                 targetName: target.name,
-                                onReady: onReady)
+                                onReady: onReady,
+                                onClose: { [weak self] in self?.window?.close() })
     }
 
     func windowWillClose(_ notification: Notification) {
+        guard let closing = notification.object as? NSWindow, closing === window else { return }
         window = nil
         currentPair = ""
         onReady = nil

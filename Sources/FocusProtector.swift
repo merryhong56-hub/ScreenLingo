@@ -27,6 +27,7 @@ final class FocusProtector: @unchecked Sendable {
     private var cachedAt: TimeInterval = 0
     private var cachedPID: Int32?
     private var cachedElementHash: CFHashCode?
+    private var cachedFrame: CGRect?
 
     func clearCache() {
         // 不阻塞主线程；队列顺序保证先清缓存，再执行后续 AX 查询。
@@ -40,6 +41,7 @@ final class FocusProtector: @unchecked Sendable {
         cachedAt = 0
         cachedPID = nil
         cachedElementHash = nil
+        cachedFrame = nil
     }
 
     /// AX 查询放在独立串行队列，避免目标应用卡死时拖住主线程和覆盖层。
@@ -79,17 +81,20 @@ final class FocusProtector: @unchecked Sendable {
         }
         let element = focusedRef as! AXUIElement
         let elementHash = CFHash(element)
+        let frame = frameAttribute(element)
 
-        // 同一应用内从输入框 A 切到 B 时 PID 不变；缓存键必须包含焦点元素身份，
-        // 否则 0.5 秒内会继续保护 A 的矩形，B 的输入内容反而暴露。
+        // 同一应用内从输入框 A 切到 B 时 PID 不变；缓存键必须包含焦点元素身份和
+        // 当前 frame，否则同一个输入框被拖动/滚动后，0.5 秒内仍会保护旧矩形。
         if now - cachedAt < 0.5,
            cachedPID == frontPID,
-           cachedElementHash == elementHash {
+           cachedElementHash == elementHash,
+           framesClose(cachedFrame, frame) {
             return cachedRegions
         }
         cachedAt = now
         cachedPID = frontPID
         cachedElementHash = elementHash
+        cachedFrame = frame
         cachedRegions = []
 
         AXUIElementSetMessagingTimeout(element, 0.08)
@@ -99,7 +104,7 @@ final class FocusProtector: @unchecked Sendable {
         let isEditableAttribute = boolAttribute(element, "AXEditable")
         guard isEditableRole || isEditableAttribute else { return [] }
 
-        guard let frame = frameAttribute(element),
+        guard let frame,
               frame.width > 4, frame.height > 4,
               frame.width.isFinite, frame.height.isFinite else {
             return []
@@ -108,6 +113,15 @@ final class FocusProtector: @unchecked Sendable {
         // 只相交一条边时，译文仍可能压在输入内容上。
         cachedRegions = [Region(rect: frame.insetBy(dx: -8, dy: -8))]
         return cachedRegions
+    }
+
+    private func framesClose(_ a: CGRect?, _ b: CGRect?) -> Bool {
+        guard let a, let b else { return a == nil && b == nil }
+        let tolerance: CGFloat = 0.5
+        return abs(a.minX - b.minX) <= tolerance &&
+            abs(a.minY - b.minY) <= tolerance &&
+            abs(a.width - b.width) <= tolerance &&
+            abs(a.height - b.height) <= tolerance
     }
 
     private func stringAttribute(_ element: AXUIElement, _ attribute: String) -> String? {

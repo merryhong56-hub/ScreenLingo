@@ -66,7 +66,8 @@ actor TranslationService {
 
     func translate(texts: [String], from: String, to: String, mode: EngineKind,
                    localAIConfig: LocalAIConfig? = nil,
-                   context: [TranslationContextItem] = []) async throws -> [String: String] {
+                   context: [TranslationContextItem] = [],
+                   glossary: [GlossaryHint] = []) async throws -> [String: String] {
         try Task.checkCancellation()
         guard from != to else { return [:] }
         var result: [String: String] = [:]
@@ -75,7 +76,8 @@ actor TranslationService {
 
         let now = Date().timeIntervalSince1970
         for text in texts {
-            let key = cacheKey(from: from, to: to, text: text, mode: mode, config: localAIConfig)
+            let key = cacheKey(from: from, to: to, text: text, mode: mode, config: localAIConfig,
+                               context: context, glossary: glossary)
             if let cached = cache[key] {
                 result[text] = cached
                 continue
@@ -109,16 +111,19 @@ actor TranslationService {
             try Task.checkCancellation()
             for (source, target) in translated {
                 result[source] = target
-                cache[cacheKey(from: from, to: to, text: source, mode: mode, config: localAIConfig)] = target
+                cache[cacheKey(from: from, to: to, text: source, mode: mode, config: localAIConfig,
+                               context: context, glossary: glossary)] = target
             }
         case .localAI:
             guard let localAIConfig else { throw LocalAIError.invalidEndpoint }
             let translated = try await LocalAIClient.translate(texts: pending, from: from, to: to,
-                                                              config: localAIConfig, context: context)
+                                                              config: localAIConfig, context: context,
+                                                              glossary: glossary)
             try Task.checkCancellation()
             for (source, target) in translated {
                 result[source] = target
-                cache[cacheKey(from: from, to: to, text: source, mode: mode, config: localAIConfig)] = target
+                cache[cacheKey(from: from, to: to, text: source, mode: mode, config: localAIConfig,
+                               context: context, glossary: glossary)] = target
             }
             // 小模型可能只漏掉个别行。保留已成功的译文，由上层按 missing
             // 显示“部分失败”，不要因为一行失败而丢掉整屏结果。
@@ -129,12 +134,14 @@ actor TranslationService {
             try Task.checkCancellation()
             for (source, target) in translated {
                 result[source] = target
-                cache[cacheKey(from: from, to: to, text: source, mode: mode, config: localAIConfig)] = target
+                cache[cacheKey(from: from, to: to, text: source, mode: mode, config: localAIConfig,
+                               context: context, glossary: glossary)] = target
             }
             // 负缓存：失败或超长的文本 45 秒内不再发网络请求。
             let failed = Set(pending).subtracting(translated.keys)
             for source in failed {
-                onlineFailureUntil[cacheKey(from: from, to: to, text: source, mode: mode)] = Date().timeIntervalSince1970 + 45
+                onlineFailureUntil[cacheKey(from: from, to: to, text: source, mode: mode,
+                                            config: localAIConfig, context: context, glossary: glossary)] = Date().timeIntervalSince1970 + 45
             }
             if translated.isEmpty, !pending.isEmpty {
                 throw TranslationFailure.onlineUnavailable
@@ -145,9 +152,40 @@ actor TranslationService {
     }
 
     private func cacheKey(from: String, to: String, text: String, mode: EngineKind,
-                          config: LocalAIConfig? = nil) -> String {
+                          config: LocalAIConfig? = nil,
+                          context: [TranslationContextItem] = [],
+                          glossary: [GlossaryHint] = []) -> String {
         let tag = mode == .localAI ? "\(mode.rawValue)|\(config?.cacheSignature ?? "")" : mode.rawValue
-        return "\(tag)|\(from)|\(to)|\(text)"
+        let contextTag = (mode == .localAI && !context.isEmpty)
+            ? "|ctx:\(Self.contextFingerprint(context))"
+            : ""
+        let glossaryTag = (mode == .localAI && !glossary.isEmpty)
+            ? "|gl:\(Self.glossaryFingerprint(glossary))"
+            : ""
+        return "\(tag)\(contextTag)\(glossaryTag)|\(from)|\(to)|\(text)"
+    }
+
+    private static func glossaryFingerprint(_ glossary: [GlossaryHint]) -> String {
+        var hash: UInt64 = 14695981039346656037
+        for item in glossary {
+            for byte in "\(item.source)\u{1F}\(item.translation)\u{1F}".utf8 {
+                hash ^= UInt64(byte)
+                hash = hash &* 1099511628211
+            }
+        }
+        return String(hash, radix: 16)
+    }
+
+    /// 稳定 FNV-1a 摘要，不能使用 Swift 的 hashValue（每次进程启动会随机化）。
+    private static func contextFingerprint(_ context: [TranslationContextItem]) -> String {
+        var hash: UInt64 = 14695981039346656037
+        for item in context {
+            for byte in "\(item.source)\u{1F}\(item.translation)\u{1F}".utf8 {
+                hash ^= UInt64(byte)
+                hash = hash &* 1099511628211
+            }
+        }
+        return String(hash, radix: 16)
     }
 
     private func trimCacheIfNeeded() {
@@ -244,7 +282,13 @@ actor TranslationService {
             case .rateLimited(let seconds):
                 let retry = max(1, seconds)
                 onlineCooldownUntil = Date().timeIntervalSince1970 + Double(retry)
-                throw TranslationFailure.onlineCoolingDown(retryAfter: retry)
+                if result.isEmpty {
+                    throw TranslationFailure.onlineCoolingDown(retryAfter: retry)
+                }
+                // 429 之前的成功条目必须保留：先返回部分结果，让上层缓存已成功
+                // 的译文；缺失条目由 Translator 写入负缓存，下一轮不再重复请求。
+                STLog.log("myMemory 429 after \(result.count) successes; cooling \(retry)s")
+                return result
             }
         }
         return result
@@ -268,6 +312,8 @@ actor TranslationService {
             do {
                 try await Task.sleep(nanoseconds: UInt64((slot - now) * 1_000_000_000))
             } catch {
+                // 取消不应占用一个在线时间槽：归还本次预留的 slot。
+                nextOnlineSlotAt = slot
                 onlineRequestInFlight = false
                 throw error
             }

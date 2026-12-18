@@ -3,6 +3,7 @@ import Carbon
 import Translation
 import CoreGraphics
 import ScreenCaptureKit
+import UniformTypeIdentifiers
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -16,6 +17,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let stabilityGate = TextStabilityGate()
     private lazy var control = ControlWindowController(settings: settings)
     private lazy var localAISettingsWindow = LocalAISettingsWindowController(settings: settings)
+    private let glossaryStore = CustomGlossaryStore()
+    private lazy var glossaryWindow = GlossaryWindowController(settings: settings, store: glossaryStore)
+    private lazy var memoryWindow = TranslationMemoryWindowController(store: translationMemory)
     private var lastFrontWindowID: CGWindowID?
     private var lastActiveBundleID: String?
 
@@ -27,6 +31,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var timer: Timer?
     private var scanTask: Task<Void, Never>?
     private var analysisTask: Task<[(DisplayShot, AnalyzerOutput)], Never>?
+    private var scanProbeTask: Task<Void, Never>?
+    private var scanProbeID = 0
+    private var scanAttemptID = 0
+    private var lastScanProbeAt: TimeInterval = 0
+    private var queuedScan = false
+    private var prefetchedShots: [DisplayShot]?
+    private var activeScanFrames: [CGDirectDisplayID: (hash: UInt64, thumbnail: [UInt8])] = [:]
     private var startTask: Task<Void, Never>?
     private var startGeneration = 0
     private var sessionInactive = false
@@ -35,12 +46,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var pendingMissingLanguageCodes: [String] = []
 
     private var isPaused: Bool { sessionInactive || screenLocked }
-    private typealias ScreenState = (hash: UInt64, blocks: [OverlayBlock], thumbnail: [UInt8], protection: UInt64)
+    private typealias ScreenState = (hash: UInt64, blocks: [OverlayBlock], thumbnail: [UInt8],
+                                     protection: UInt64, needsRecheck: Bool)
     private var screenStates: [CGDirectDisplayID: ScreenState] = [:]
     private var permissionAlertShown = false
     private var translationCache: [String: String] = [:]
     private let translationMemory = TranslationMemoryStore()
-    private var recentContext: [String: [TranslationContextItem]] = [:]
+    private struct RecentContextKey: Hashable {
+        let bundleID: String
+        let windowID: String
+        let source: String
+        let target: String
+        let engine: String
+    }
+    private var recentContext: [RecentContextKey: [TranslationContextItem]] = [:]
     private var stabilityFollowups: [CGDirectDisplayID: Int] = [:]
     private var captureFailures = 0
     private var captureBackoffUntil: TimeInterval = 0
@@ -63,18 +82,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         control.onKeyboardProtection = { [weak self] in self?.openAccessibilitySettings() }
         control.onRetry = { [weak self] in self?.retryTranslation() }
         control.onStability = { [weak self] enabled in
-            self?.settings.stabilityGateEnabled = enabled
-            self?.stabilityGate.resetAll()
-            self?.stabilityFollowups.removeAll()
+            guard let self else { return }
+            self.settings.stabilityGateEnabled = enabled
+            // 使正在执行的旧扫描失效，并强制下一轮重新 OCR 当前静止画面。
+            self.generation += 1
+            self.cancelCurrentScan()
+            self.overlay.clear()
+            self.screenStates.removeAll()
+            self.stabilityGate.resetAll()
+            self.stabilityFollowups.removeAll()
+            self.clearRecentContext()
         }
         control.onParagraph = { [weak self] enabled in
             self?.settings.paragraphMergeEnabled = enabled
             self?.restartIfRunning()
         }
         control.onLocalAISettings = { [weak self] in self?.localAISettingsWindow.show() }
-        localAISettingsWindow.onSave = { [weak self] _ in
-            self?.restartIfRunning()
+        control.onGlossary = { [weak self] in self?.showGlossaryWindow() }
+        control.onMemory = { [weak self] in self?.showMemoryWindow() }
+        control.onDiagnostics = { [weak self] in self?.exportDiagnostics() }
+        control.onCaptureScope = { [weak self] scope in self?.applyCaptureScope(scope) }
+        control.onFallbackLocal = { [weak self] enabled in
+            self?.settings.fallbackToLocalEnabled = enabled
             self?.control.refreshSettings()
+        }
+        control.onFallbackOnline = { [weak self] enabled in self?.applyFallbackOnline(enabled) }
+        glossaryWindow.onChange = { [weak self] in
+            guard let self else { return }
+            self.clearRecentContext()
+            self.stabilityGate.resetAll()
+            self.screenStates.removeAll()
+            if self.running { self.restartIfRunning() }
+        }
+        memoryWindow.onChanged = { [weak self] in
+            guard let self else { return }
+            self.translationCache = self.translationMemory.entries
+            self.clearRecentContext()
+        }
+        localAISettingsWindow.onSave = { [weak self] _ in
+            guard let self else { return }
+            // 模型/温度/endpoint/Key 变化后旧 cacheSignature 的持久记忆永远不会再命中，
+            // 保存时清掉，避免它们占着 3000 条配额。
+            let activeSignature = self.settings.localAIConfig.cacheSignature
+            let purged = self.translationMemory.removeEntries { key in
+                key.hasPrefix("localAI|v2|") && !key.hasPrefix("localAI|v2|\(activeSignature)|")
+            }
+            if purged > 0 {
+                self.translationCache = self.translationMemory.entries
+                self.translationMemory.flushAsync()
+            }
+            self.clearRecentContext()
+            self.restartIfRunning()
+            self.control.refreshSettings()
         }
         overlay.coverBackground = settings.coverBackground
         overlay.onWindowsChanged = { [weak self] in
@@ -111,6 +170,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         stopScanning(clearOverlay: true)
+        // 正常退出时同步落盘；异步 flush 可能在进程结束前还没执行。
+        translationMemory.flush()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -151,6 +212,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func applySource(_ language: AppLanguage) {
         guard language != settings.source else { return }
         settings.source = language
+        clearRecentContext()
         autoLanguagePromptShown = false
         pendingMissingLanguageCodes = []
         restartIfRunning()
@@ -160,6 +222,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func applyTarget(_ language: AppLanguage) {
         guard language != settings.target else { return }
         settings.target = language
+        clearRecentContext()
         // 目标语言变了，自动检测缺包提示和候选集合都要重新检查。
         autoLanguagePromptShown = false
         pendingMissingLanguageCodes = []
@@ -181,7 +244,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             settings.onlineConsentGiven = true
         }
+        if engine == .localAI && !confirmLocalAIRemoteIfNeeded() {
+            control.refreshSettings()
+            return
+        }
         settings.engine = engine
+        clearRecentContext()
         restartIfRunning()
         control.refreshSettings()
     }
@@ -276,10 +344,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         intervalItem.submenu = intervalMenu
         menu.addItem(intervalItem)
 
+        let scopeItem = NSMenuItem(title: "翻译范围", action: nil, keyEquivalent: "")
+        let scopeMenu = NSMenu()
+        for scope in CaptureScope.allCases {
+            let item = NSMenuItem(title: scope.name, action: #selector(selectCaptureScope(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = scope.rawValue
+            scopeMenu.addItem(item)
+        }
+        scopeItem.submenu = scopeMenu
+        menu.addItem(scopeItem)
+
         let retryItem = NSMenuItem(title: "重试翻译", action: #selector(retryTranslation), keyEquivalent: "r")
         retryItem.target = self
         retryItem.tag = 400
         menu.addItem(retryItem)
+
+        menu.addItem(.separator())
+
+        let glossaryItem = NSMenuItem(title: "自定义术语库…", action: #selector(openGlossaryWindow), keyEquivalent: "")
+        glossaryItem.target = self
+        menu.addItem(glossaryItem)
+
+        let memoryItem = NSMenuItem(title: "翻译记忆管理…", action: #selector(openMemoryWindow), keyEquivalent: "")
+        memoryItem.target = self
+        menu.addItem(memoryItem)
+
+        let diagnosticsItem = NSMenuItem(title: "导出诊断信息…", action: #selector(exportDiagnosticsFromMenu), keyEquivalent: "")
+        diagnosticsItem.target = self
+        menu.addItem(diagnosticsItem)
 
         menu.addItem(.separator())
 
@@ -338,6 +431,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 item.state = (value == settings.engine) ? .on : .off
             }
         }
+        if let scopeSubmenu = menu.item(withTitle: "翻译范围")?.submenu {
+            for item in scopeSubmenu.items {
+                let value = (item.representedObject as? String).flatMap(CaptureScope.init(rawValue:))
+                item.state = (value == settings.captureScope) ? .on : .off
+            }
+        }
         if let coverItem = menu.item(withTag: 200) {
             coverItem.state = settings.coverBackground ? .on : .off
         }
@@ -355,8 +454,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let scopeItem = menu.item(withTag: 302) {
             scopeItem.title = "软件翻译范围：\(settings.appFilterMode.shortName)…"
         }
+        // 准备语言包与回退到 Apple 本地引擎都可能用到，菜单与控制窗按钮保持一致：始终可用。
         if let prepareItem = menu.item(withTitle: "准备翻译语言包…") {
-            prepareItem.isEnabled = settings.engine == .local
+            prepareItem.isEnabled = true
         }
     }
 
@@ -365,6 +465,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func toggleScanning() {
         if running {
             stopScanning(clearOverlay: true)
+            control.showStatus("已停止", color: .secondaryLabelColor)
             updateStatusIcon()
         } else if starting {
             cancelStartup()
@@ -390,7 +491,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if engine == .online && !settings.onlineConsentGiven {
             guard confirmOnlineConsent() else { return }
         }
+        if engine == .localAI && !confirmLocalAIRemoteIfNeeded() { return }
         settings.engine = engine
+        clearRecentContext()
         restartIfRunning()
         control.refreshSettings()
     }
@@ -410,8 +513,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         control.refreshSettings()
     }
 
+    @objc private func selectCaptureScope(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let scope = CaptureScope(rawValue: raw) else { return }
+        applyCaptureScope(scope)
+    }
+
+    private func applyCaptureScope(_ scope: CaptureScope) {
+        guard scope != settings.captureScope else { return }
+        settings.captureScope = scope
+        // 只重置当前画面状态，不删除用户已保存的翻译记忆。
+        if running { restartIfRunning() }
+        control.refreshSettings()
+    }
+
+    private func applyFallbackOnline(_ enabled: Bool) {
+        if enabled && !settings.onlineConsentGiven {
+            let alert = NSAlert()
+            alert.messageText = "允许自动回退到在线翻译？"
+            alert.informativeText = "开启后，当主引擎失败或漏翻时，未翻译的文字会自动发送到 MyMemory（mymemory.translated.net）。截图、窗口标题和应用信息不会上传；本地离线翻译本身不会上传任何内容。"
+            alert.addButton(withTitle: "同意并开启")
+            alert.addButton(withTitle: "取消")
+            guard alert.runModal() == .alertFirstButtonReturn else {
+                control.refreshSettings()
+                return
+            }
+            settings.onlineConsentGiven = true
+        }
+        settings.fallbackToOnlineEnabled = enabled
+        control.refreshSettings()
+    }
+
+    @objc private func openGlossaryWindow() { showGlossaryWindow() }
+
+    @objc private func openMemoryWindow() { showMemoryWindow() }
+
+    private func showGlossaryWindow() { glossaryWindow.show() }
+
+    private func showMemoryWindow() { memoryWindow.show() }
+
+    @objc private func exportDiagnosticsFromMenu() { exportDiagnostics() }
+
     @objc private func retryTranslation() {
-        clearTranslationCache()
+        // 重试只清运行时缓存、失败记录与当前画面状态；绝不删除持久翻译记忆。
+        translationCache.removeAll(keepingCapacity: true)
+        clearRecentContext()
         Task { @MainActor in
             await translator.resetFailures()
             if self.running {
@@ -496,6 +642,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         cancelCurrentScan()
         overlay.clear()
         screenStates.removeAll()
+        stabilityGate.resetAll()
+        stabilityFollowups.removeAll()
+        clearRecentContext()
+        lastActiveBundleID = nil
         lastFrontWindowID = nil
         scanOnce()
     }
@@ -538,6 +688,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         timer = nil
         overlay.clear()
         screenStates.removeAll()
+        stabilityGate.resetAll()
+        stabilityFollowups.removeAll()
+        clearRecentContext()
+        lastActiveBundleID = nil
+        lastFrontWindowID = nil
         control.showStatus(reason, color: .systemOrange)
         updateStatusIcon()
     }
@@ -558,6 +713,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         overlay.showAll()
         invalidateScanner()
         screenStates.removeAll()
+        stabilityGate.resetAll()
+        stabilityFollowups.removeAll()
+        clearRecentContext()
+        lastActiveBundleID = nil
+        lastFrontWindowID = nil
         startTimer()
         scanOnce()
     }
@@ -585,13 +745,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshScreenLocked()
         generation += 1
         cancelCurrentScan()
+        screenStates.removeAll()
+        stabilityGate.resetAll()
+        stabilityFollowups.removeAll()
+        clearRecentContext()
+        lastActiveBundleID = nil
+        lastFrontWindowID = nil
         if isPaused {
+            timer?.invalidate()
             control.showStatus("屏幕已锁定/会话未激活，翻译暂停", color: .systemOrange)
             updateStatusIcon()
             return
         }
         invalidateScanner()
-        screenStates.removeAll()
         startTimer()
         scanOnce()
     }
@@ -619,6 +785,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         generation += 1
         cancelCurrentScan()
         screenStates.removeAll()
+        stabilityGate.resetAll()
+        stabilityFollowups.removeAll()
+        clearRecentContext()
+        lastActiveBundleID = nil
+        lastFrontWindowID = nil
         invalidateScanner()
         scanOnce()
     }
@@ -629,6 +800,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 不会出现 5 秒后原来的启动流程又自己开始的情况。
     private func requestStartScanning() {
         guard !running, !starting else { return }
+        if settings.engine == .online, !settings.onlineConsentGiven, !confirmOnlineConsent() { return }
+        if settings.engine == .localAI, !confirmLocalAIRemoteIfNeeded() { return }
         startGeneration += 1
         let startGen = startGeneration
         starting = true
@@ -757,9 +930,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshScreenLocked()
         scanTask?.cancel()
         scanTask = nil
+        scanProbeTask?.cancel()
+        scanProbeTask = nil
         busy = false
+        queuedScan = false
+        prefetchedShots = nil
+        activeScanFrames.removeAll()
+        lastScanProbeAt = 0
         updateRemovalDelay()
         screenStates.removeAll()
+        clearRecentContext()
         control.setStarting(false, running: true)
         if isPaused {
             control.showStatus("屏幕已锁定/会话未激活，翻译暂停", color: .systemOrange)
@@ -795,16 +975,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         scanTask = nil
         analysisTask?.cancel()
         analysisTask = nil
+        scanProbeTask?.cancel()
+        scanProbeTask = nil
         timer?.invalidate()
         timer = nil
         busy = false
+        queuedScan = false
+        prefetchedShots = nil
+        activeScanFrames.removeAll()
         screenStates.removeAll()
         stabilityGate.resetAll()
         stabilityFollowups.removeAll()
+        clearRecentContext()
         if clearOverlay {
             overlay.hideAll()
             overlay.removeAll()
         }
+        control.showStatus("已停止", color: .secondaryLabelColor)
         updateStatusIcon()
     }
 
@@ -836,7 +1023,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         scanTask = nil
         analysisTask?.cancel()
         analysisTask = nil
+        scanProbeTask?.cancel()
+        scanProbeTask = nil
         busy = false
+        queuedScan = false
+        prefetchedShots = nil
+        activeScanFrames.removeAll()
+        lastScanProbeAt = 0
+    }
+
+    /// 最新帧优先：忙碌时不是直接丢弃定时触发，而是低频截取最新画面与在途画面比较；
+    /// 只有发生明显变化才抢占取消旧任务，并用已截到的最新帧立即开始新一轮。
+    private func probeLatestFrameIfNeeded() {
+        guard running, !isPaused, busy, scanProbeTask == nil, !activeScanFrames.isEmpty else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let minInterval = max(0.2, min(0.5, settings.interval * 1.5))
+        guard now - lastScanProbeAt >= minInterval else { return }
+        lastScanProbeAt = now
+        let active = activeScanFrames
+        let currentGeneration = generation
+        let activeAttempt = scanAttemptID
+        scanProbeID += 1
+        let probeID = scanProbeID
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.scanProbeID == probeID { self.scanProbeTask = nil }
+            }
+            let latest: [DisplayShot]
+            do {
+                latest = try await self.scanner.captureAll()
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, self.running, !self.isPaused,
+                  self.generation == currentGeneration, self.busy,
+                  self.scanAttemptID == activeAttempt else { return }
+            let activeIDs = Set(active.keys)
+            let latestIDs = Set(latest.map(\.displayID))
+            var preempt = activeIDs != latestIDs
+            if !preempt {
+                for shot in latest {
+                    guard let previous = active[shot.displayID] else {
+                        preempt = true
+                        break
+                    }
+                    if ScanQueuePolicy.shouldPreempt(activeHash: previous.hash,
+                                                     activeThumbnail: previous.thumbnail,
+                                                     latestHash: shot.hash,
+                                                     latestThumbnail: shot.thumbnail) {
+                        preempt = true
+                        break
+                    }
+                }
+            }
+            if preempt {
+                self.preemptForLatestFrame(shots: latest, expectedGeneration: currentGeneration)
+            }
+        }
+        scanProbeTask = task
+    }
+
+    private func preemptForLatestFrame(shots: [DisplayShot], expectedGeneration: Int) {
+        guard generation == expectedGeneration, busy, running, !isPaused else { return }
+        STLog.log("preempt scan for latest frame: gen=\(generation) shots=\(shots.count)")
+        generation += 1
+        scanProbeTask = nil
+        cancelCurrentScan()
+        overlay.clear()
+        screenStates.removeAll()
+        stabilityGate.resetAll()
+        stabilityFollowups.removeAll()
+        clearRecentContext()
+        lastActiveBundleID = nil
+        lastFrontWindowID = nil
+        prefetchedShots = shots
+        scanOnce()
     }
 
     private func startTimer() {
@@ -899,7 +1161,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let primaryHeight = primaryScreen?.frame.height ?? shot.screenFrame.height
         let screenBounds = CGRect(origin: .zero, size: shot.pointSize)
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+        // 全局只有一个“当前活动窗口”：窗口列表按前后顺序排列，
+        // 第一个非本应用的普通窗口即为活动窗口；只在它所在的屏幕上放行。
+        let globalFrontWindowNumber: Int? = list.first(where: { window in
+            guard let layer = window[kCGWindowLayer as String] as? Int, layer >= 0, layer <= 8,
+                  let ownerPID = (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  ownerPID != getpid() else { return false }
+            let alpha = (window[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
+            let width = (window[kCGWindowBounds as String] as? [String: Any])?["Width"] as? NSNumber
+            let height = (window[kCGWindowBounds as String] as? [String: Any])?["Height"] as? NSNumber
+            return alpha > 0.05 && (width?.doubleValue ?? 0) > 40 && (height?.doubleValue ?? 0) > 40
+        }).flatMap { $0[kCGWindowNumber as String] as? Int }
         var regions: [WindowRegion] = []
+        var ownExcludedRects: [CGRect] = []
+        var frontWindowRegion: WindowRegion?
         for window in list {
             guard let layer = window[kCGWindowLayer as String] as? Int, layer >= 0, layer <= 8,
                   let b = window[kCGWindowBounds as String] as? [String: Any] else { continue }
@@ -923,15 +1198,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 // 自己应用的窗口（控制窗、软件选择面板等）都挡住，避免把自己的设置界面也翻译。
                 // 覆盖层 NSPanel 是 layer 1，直接跳过，否则整屏都会被当成“不翻译”。
                 if layer != 1, clipped.width > 30, clipped.height > 30 {
+                    ownExcludedRects.append(clipped)
                     regions.append(WindowRegion(rect: clipped, isExcluded: true))
                 }
                 continue
             }
 
             let bundle = ownerPID.flatMap { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
-            regions.append(WindowRegion(rect: clipped,
-                                        isExcluded: !settings.shouldTranslate(bundleID: bundle)))
+            let allowed = settings.shouldTranslate(bundleID: bundle)
+            let region = WindowRegion(rect: clipped, isExcluded: !allowed)
+            let windowNumber = window[kCGWindowNumber as String] as? Int
+            if frontWindowRegion == nil, let windowNumber,
+               windowNumber == globalFrontWindowNumber {
+                frontWindowRegion = region
+            }
+            regions.append(region)
         }
+
+        if settings.captureScope == .frontWindow {
+            // 只翻译当前最前面的普通窗口：其他窗口和桌面背景全部排除。
+            // 本应用自己的控制窗/面板仍覆盖在最上层，落在其中的文字继续受保护。
+            var scoped = ownExcludedRects.map { WindowRegion(rect: $0, isExcluded: true) }
+            if let frontWindowRegion {
+                scoped.append(frontWindowRegion)
+            }
+            scoped.append(WindowRegion(rect: screenBounds, isExcluded: true))
+            return scoped
+        }
+
         // 没有任何普通窗口覆盖的地方就是桌面背景；Finder 是否被勾选决定桌面能否翻译。
         let desktopEnabled = settings.shouldTranslate(bundleID: "com.apple.finder")
         regions.append(WindowRegion(rect: screenBounds, isExcluded: !desktopEnabled))
@@ -1015,22 +1309,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return clipped
     }
 
+    /// 在每次定时触发时优先检查隐私阻挡，即使已有扫描/网络请求在途也不跳过。
+    /// 这样安全输入或系统密码窗口出现后，能取消旧 generation，阻止后续批次继续发送。
+    private func cancelAndClearForPrivacyBlock(status: String) {
+        generation += 1
+        cancelCurrentScan()
+        overlay.clear()
+        screenStates.removeAll()
+        stabilityGate.resetAll()
+        stabilityFollowups.removeAll()
+        clearRecentContext()
+        lastActiveBundleID = nil
+        lastFrontWindowID = nil
+        control.showStatus(status, color: .systemOrange)
+    }
+
     func scanOnce() {
-        guard running, !busy, !isPaused else { return }
-        // 锁屏通知可能延迟/丢失；每轮扫描入口再查一次，查询不可用时不阻断。
+        guard running, !isPaused else { return }
+        // 锁屏通知可能延迟/丢失；每轮定时触发都检查，即使 busy 也必须优先处理。
         if screenLockedNow() == true {
             noteScreenLockedForScan()
             pauseScanning(reason: "屏幕已锁定，翻译暂停")
             return
         }
-        // 系统密码框/钥匙串等安全输入状态下，不读取、不覆盖屏幕，避免泄露或遮挡。
+        // 系统密码框/钥匙串等安全输入状态下，不读取、不覆盖屏幕；若旧任务正在执行，
+        // 立即取消它，避免随后还有新的 OCR/翻译批次发送。
         if IsSecureEventInputEnabled() {
-            overlay.clear()
-            screenStates.removeAll()
-            control.showStatus("检测到安全输入（密码框），翻译已暂停", color: .systemOrange)
+            cancelAndClearForPrivacyBlock(status: "检测到安全输入（密码框），翻译已暂停")
             return
         }
-        if ProcessInfo.processInfo.systemUptime < captureBackoffUntil { return }
+        if Self.hasBlockingSystemUI() {
+            cancelAndClearForPrivacyBlock(status: "检测到系统安全窗口，翻译已暂停")
+            return
+        }
+        guard !busy else {
+            // 不再直接丢弃新帧：记录还有一轮待扫，并尝试用最新画面抢占慢任务。
+            queuedScan = true
+            probeLatestFrameIfNeeded()
+            return
+        }
+        // 预取帧只能在确认不忙碌后取走，避免未来某条路径在 busy 时把它丢掉。
+        let prefetched = prefetchedShots
+        prefetchedShots = nil
+        if prefetched == nil, ProcessInfo.processInfo.systemUptime < captureBackoffUntil { return }
         // 兜底：不依赖 NSWorkspace 通知。即使用 AppleScript/程序化激活切回本应用，
         // 也在第一帧扫描时清掉上一界面的旧译文，避免它们继续盖在新界面上。
         let activeBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
@@ -1040,36 +1361,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             screenStates.removeAll()
             stabilityGate.resetAll()
             stabilityFollowups.removeAll()
+            clearRecentContext()
             lastFrontWindowID = nil
         }
         lastActiveBundleID = activeBundle
-        if Self.hasBlockingSystemUI() {
-            overlay.clear()
-            screenStates.removeAll()
-            return
-        }
         // 前台窗口变了（同一应用内切窗口，或从别的应用切回来）就立刻清空旧界面译文。
         // 通知会在应用切换时先清一次；这里再按窗口 ID 兜底，覆盖同一应用内切窗口的情况。
         let frontID = frontmostWindowID()
-        if let frontID, let previous = lastFrontWindowID, previous != frontID {
-            STLog.log("front window changed \(previous) -> \(frontID), clearing overlay")
+        // 前台窗口从有到无（关闭/最小化最后一个窗口回到桌面）同样需要清理旧译文。
+        if let previous = lastFrontWindowID, previous != frontID {
+            STLog.log("front window changed \(previous) -> \(frontID.map(String.init) ?? "nil"), clearing overlay")
             overlay.clear()
             screenStates.removeAll()
             stabilityGate.resetAll()
             stabilityFollowups.removeAll()
+            clearRecentContext()
         }
         lastFrontWindowID = frontID
 
         busy = true
+        queuedScan = false
+        activeScanFrames.removeAll()
+        lastScanProbeAt = 0
+        scanAttemptID += 1
         let currentGeneration = generation
-        let task = Task { @MainActor in
+        let currentAttempt = scanAttemptID
+        let task = Task { @MainActor [self] in
             defer {
                 // 只有仍属于本次扫描时才复位 busy。stop/切屏/切应用会把 generation
                 // 递增并 cancel 旧任务；旧任务不能把新任务的 busy 清掉，否则会出现
                 // 两次 captureAll 并发。
-                if self.generation == currentGeneration {
+                if self.generation == currentGeneration && self.scanAttemptID == currentAttempt {
                     self.busy = false
                     self.scanTask = nil
+                    self.activeScanFrames.removeAll()
+                    self.lastScanProbeAt = 0
+                    if self.queuedScan && self.running && !self.isPaused {
+                        // 翻译期间有新的定时触发被合并，完成后立刻补扫最新一帧。
+                        self.queuedScan = false
+                        self.scanOnce()
+                    }
                 }
             }
         let source = settings.source
@@ -1079,17 +1410,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let mergeParagraphs = settings.paragraphMergeEnabled
         let stabilityEnabled = settings.stabilityGateEnabled
         let localAIConfig = engine == .localAI ? settings.localAIConfig : nil
+        let contextEnabledSnapshot = settings.localAIContextEnabled
         let statesSnapshot = screenStates
 
             let shots: [DisplayShot]
             var recoveredFromCaptureFailure = false
             do {
-                shots = try await scanner.captureAll()
+                if let prefetched {
+                    shots = prefetched
+                } else {
+                    shots = try await scanner.captureAll()
+                }
                 // 取消标记只设置标志位；截屏返回后必须自己检查，否则旧任务仍会 OCR、
                 // 翻译甚至把上一个界面的文字发到在线引擎。
                 guard !Task.isCancelled,
                       self.generation == currentGeneration,
                       !self.isPaused else { return }
+                // 记录在途帧指纹，供忙碌期间的“最新帧优先”探针比较。
+                self.activeScanFrames = Dictionary(shots.map {
+                    ($0.displayID, (hash: $0.hash, thumbnail: $0.thumbnail))
+                }, uniquingKeysWith: { first, _ in first })
                 recoveredFromCaptureFailure = self.captureFailures > 0
                 self.captureFailures = 0
                 self.captureBackoffUntil = 0
@@ -1106,6 +1446,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     // 只清覆盖层不够：画面 hash 还留在 screenStates 里，恢复后
                     // 同一画面会被判成“未变化”，静态页面的译文永远不会回来。
                     self.screenStates.removeAll()
+                    self.stabilityGate.resetAll()
+                    self.stabilityFollowups.removeAll()
+                    self.clearRecentContext()
+                    self.lastActiveBundleID = nil
                     self.lastFrontWindowID = nil
                     if self.captureFailures == 1 {
                         self.control.showStatus("读取屏幕失败，正在重试：\(error.localizedDescription)", color: .systemOrange)
@@ -1143,11 +1487,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }, uniquingKeysWith: { first, _ in first })
             let changed = shots.filter { shot in
                 guard let state = statesSnapshot[shot.displayID] else { return true }
-                // 保护集合（输入框/自己窗口）变化时即使像素 hash 不变也要重扫，
-                // 否则被保护移除的译文不会恢复。
-                if state.protection != (protectionSignatureByDisplay[shot.displayID] ?? 0) { return true }
-                if state.hash == shot.hash { return false }
-                return Self.thumbnailDiffers(old: state.thumbnail, new: shot.thumbnail)
+                // needsRecheck 是独立状态，不用伪造 hash。稳定闸门仍 pending 时，
+                // 即使整屏缩略图完全不变，也必须在下一轮重新 OCR。
+                let protectionChanged = state.protection != (protectionSignatureByDisplay[shot.displayID] ?? 0)
+                return ScanStatePolicy.shouldAnalyze(
+                    previousHash: state.hash,
+                    currentHash: shot.hash,
+                    needsRecheck: state.needsRecheck,
+                    thumbnailChanged: Self.thumbnailDiffers(old: state.thumbnail, new: shot.thumbnail),
+                    protectionChanged: protectionChanged)
             }
             STLog.log("scan: shots=\(shots.count) changed=\(changed.count)")
             if changed.isEmpty {
@@ -1204,8 +1552,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
 
             let engineTag = engine == .localAI
-                ? "localAI|\(localAIConfig?.cacheSignature ?? "")"
+                ? "localAI|v2|\(localAIConfig?.cacheSignature ?? "")"
                 : engine.rawValue
+            // 上下文开启时，同一原文在不同应用/窗口的近期上下文下可能得到不同译文，
+            // 因此不命中跨启动的持久缓存；Translator 的上下文指纹缓存仍会生效。
+            let usePersistentCache = !(engine == .localAI && contextEnabledSnapshot)
+            let fallbackChain = EngineFallbackPolicy.fallbackChain(
+                primary: engine,
+                allowLocal: settings.fallbackToLocalEnabled,
+                allowOnline: settings.fallbackToOnlineEnabled,
+                onlineConsent: settings.onlineConsentGiven)
+            let fallbackConfig = localAIConfig
+            func memoryTag(for used: EngineKind) -> String {
+                used == .localAI ? "localAI|v2|\(localAIConfig?.cacheSignature ?? "")" : used.rawValue
+            }
+            let recentContextKey: (String) -> RecentContextKey = { sourceCode in
+                RecentContextKey(bundleID: self.lastActiveBundleID ?? "",
+                                 windowID: String(self.lastFrontWindowID ?? 0),
+                                 source: sourceCode,
+                                 target: target.code,
+                                 engine: engineTag)
+            }
 
             // 汇总需要翻译的文本；常见界面用语直接用固定译法
             var translations: [String: String] = [:]
@@ -1213,16 +1580,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             for (_, output) in analyzed {
                 for line in output.lines {
                     let cacheKey = "\(line.sourceCode)|\(line.text)"
-                    if let term = UITermGlossary.translation(for: line.text, target: target) {
+                    // 用户自定义术语优先于内置词表和模型输出；术语库随改随生效，不读写翻译缓存。
+                    if let term = self.glossaryStore.translation(for: line.text, targetCode: target.code)
+                        ?? UITermGlossary.translation(for: line.text, target: target) {
                         translations[cacheKey] = term
                         continue
                     }
                     // 保留大小写和句末标点：Hello. / Hello! / HELLO 不应共享同一条译文。
                     let stableText = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
                     let persistentKey = "\(engineTag)|\(target.code)|\(line.sourceCode)|\(stableText)"
-                    if let cached = translationCache[persistentKey] {
-                        translations[cacheKey] = cached
-                        continue
+                    if usePersistentCache {
+                        // 主引擎缓存未命中时，再检查当前回退链中引擎的结果（回退成功的译文会按回退引擎 tag 持久化）。
+                        var candidateKeys = [persistentKey]
+                        for fallbackEngine in fallbackChain {
+                            let tag = memoryTag(for: fallbackEngine)
+                            candidateKeys.append("\(tag)|\(target.code)|\(line.sourceCode)|\(stableText)")
+                        }
+                        if let cached = candidateKeys.lazy.compactMap({ self.translationCache[$0] }).first {
+                            translations[cacheKey] = cached
+                            continue
+                        }
                     }
                     let key = line.sourceCode
                     if textGroups[key] == nil { textGroups[key] = [] }
@@ -1235,64 +1612,131 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             STLog.log("lines per shot: \(analyzed.map { $0.1.lines.count }) groups=\(textGroups.mapValues { $0.count })")
             var partialFailures: [String] = []
             var firstTranslationError: String?
+            var usedFallbacks = Set<String>()
+            @MainActor func stillCurrent() -> Bool {
+                !Task.isCancelled && self.generation == currentGeneration && !self.isPaused
+            }
 
-            @MainActor func store(_ result: [String: String], sourceCode: String) {
+            @MainActor func store(_ result: [String: String], sourceCode: String,
+                                  orderedTexts: [String], usedEngine: EngineKind) {
+                let usedTag = memoryTag(for: usedEngine)
+                let contextDependent = usedEngine == .localAI && contextEnabledSnapshot
                 for (key, value) in result {
                     translations["\(sourceCode)|\(key)"] = value
                     let stable = key.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let memoryKey = "\(engineTag)|\(target.code)|\(sourceCode)|\(stable)"
-                    translationCache[memoryKey] = value
-                    translationMemory.set(value, forKey: memoryKey)
-                }
-                if settings.engine == .localAI, settings.localAIContextEnabled {
-                    var items = recentContext[sourceCode] ?? []
-                    for (source, translated) in result {
-                        if let index = items.firstIndex(where: { $0.source == source }) {
-                            items[index] = TranslationContextItem(source: source, translation: translated)
-                        } else {
-                            items.append(TranslationContextItem(source: source, translation: translated))
-                        }
+                    let memoryKey = "\(usedTag)|\(target.code)|\(sourceCode)|\(stable)"
+                    if !contextDependent {
+                        translationCache[memoryKey] = value
+                        translationMemory.set(value, forKey: memoryKey)
                     }
-                    recentContext[sourceCode] = Array(items.suffix(8))
                 }
+                if usedEngine == .localAI, contextEnabledSnapshot {
+                    let contextKey = recentContextKey(sourceCode)
+                    var items = recentContext[contextKey] ?? []
+                    // 用输入顺序维护上下文的时间/阅读顺序；重新出现的词移到最新位置。
+                    for source in orderedTexts {
+                        guard let translated = result[source] else { continue }
+                        items.removeAll { $0.source == source }
+                        items.append(TranslationContextItem(source: source, translation: translated))
+                    }
+                    recentContext[contextKey] = Array(items.suffix(8))
+                }
+                trimTranslationCacheIfNeeded()
                 translationMemory.flushAsync()
             }
 
             for (sourceCode, texts) in textGroups {
-                guard !Task.isCancelled, self.generation == currentGeneration, !self.isPaused else { return }
+                guard stillCurrent() else { return }
+                var groupResult: [String: String] = [:]
+                var groupEngine: [String: EngineKind] = [:]
+                let context = (engine == .localAI && contextEnabledSnapshot)
+                    ? (recentContext[recentContextKey(sourceCode)] ?? [])
+                    : []
+                let hints = engine == .localAI
+                    ? glossaryStore.hints(for: texts, targetCode: target.code)
+                    : []
                 do {
-                    let context = (engine == .localAI && settings.localAIContextEnabled)
-                        ? (recentContext[sourceCode] ?? [])
-                        : []
                     let result = try await translator.translate(texts: texts, from: sourceCode,
                                                                  to: target.code, mode: engine,
                                                                  localAIConfig: localAIConfig,
-                                                                 context: context)
-                    guard !Task.isCancelled, self.generation == currentGeneration, !self.isPaused else { return }
-                    store(result, sourceCode: sourceCode)
+                                                                 context: context, glossary: hints)
+                    guard stillCurrent() else { return }
+                    for (key, value) in result {
+                        groupResult[key] = value
+                        groupEngine[key] = engine
+                    }
+                } catch is CancellationError {
+                    return
                 } catch {
                     // 一个语言组失败不应该让整个实时会话停掉。先尝试逐条降级，
-                    // 成功的行仍然显示；失败的行保留原文，并在控制窗提示“部分失败”。
-                    // 注意：组错误本身不能无条件记成部分失败，否则逐条重试全部成功
-                    // 仍会显示橙色误报；等最终 missingCount 出来再决定。
+                    // 成功的行仍然显示；缺失行随后交给可选回退链。
                     STLog.log("translation group failed \(sourceCode): \(error.localizedDescription)")
                     if firstTranslationError == nil {
                         firstTranslationError = "\(sourceCode): \(error.localizedDescription)"
                     }
                     for text in texts {
-                        guard !Task.isCancelled, self.generation == currentGeneration, !self.isPaused else { return }
+                        guard stillCurrent() else { return }
                         do {
+                            let lineContext = (engine == .localAI && contextEnabledSnapshot)
+                                ? (recentContext[recentContextKey(sourceCode)] ?? [])
+                                : []
+                            let lineHints = engine == .localAI
+                                ? glossaryStore.hints(for: [text], targetCode: target.code)
+                                : []
                             let result = try await translator.translate(texts: [text], from: sourceCode,
                                                                          to: target.code, mode: engine,
                                                                          localAIConfig: localAIConfig,
-                                                                         context: recentContext[sourceCode] ?? [])
-                            guard !Task.isCancelled, self.generation == currentGeneration, !self.isPaused else { return }
-                            store(result, sourceCode: sourceCode)
+                                                                         context: lineContext,
+                                                                         glossary: lineHints)
+                            guard stillCurrent() else { return }
+                            if let value = result[text] {
+                                groupResult[text] = value
+                                groupEngine[text] = engine
+                            }
+                        } catch is CancellationError {
+                            return
                         } catch {
                             STLog.log("line translation failed: \(error.localizedDescription)")
                         }
                     }
                 }
+
+                // 可选回退链只补缺行。在线回退必须同时满足“用户开启”与“已同意联网”，
+                // 不在失败后静默上传。
+                var missing = texts.filter { groupResult[$0] == nil }
+                for fallback in fallbackChain where !missing.isEmpty {
+                    guard stillCurrent() else { return }
+                    do {
+                        let fbHints = fallback == .localAI
+                            ? glossaryStore.hints(for: missing, targetCode: target.code)
+                            : []
+                        let result = try await translator.translate(
+                            texts: missing, from: sourceCode, to: target.code, mode: fallback,
+                            localAIConfig: fallback == .localAI ? fallbackConfig : nil,
+                            context: [], glossary: fbHints)
+                        guard stillCurrent() else { return }
+                        if !result.isEmpty { usedFallbacks.insert(fallback.shortName) }
+                        for (key, value) in result where missing.contains(key) {
+                            groupResult[key] = value
+                            groupEngine[key] = fallback
+                        }
+                        missing = texts.filter { groupResult[$0] == nil }
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        STLog.log("fallback \(fallback.rawValue) failed \(sourceCode): \(error.localizedDescription)")
+                    }
+                }
+
+                guard !groupResult.isEmpty else { continue }
+                var handledEngines = Set<EngineKind>()
+                for used in groupEngine.values { handledEngines.insert(used) }
+                for used in handledEngines {
+                    let subset = groupResult.filter { (groupEngine[$0.key] ?? engine) == used }
+                    let ordered = texts.filter { subset[$0] != nil }
+                    store(subset, sourceCode: sourceCode, orderedTexts: ordered, usedEngine: used)
+                }
+                guard stillCurrent() else { return }
             }
 
             let expectedCount = textGroups.values.reduce(0) { $0 + $1.count }
@@ -1303,7 +1747,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let detail = firstTranslationError ?? "语言包未安装或在线服务不可用"
                 partialFailures.append("缺少 \(missingCount)/\(expectedCount) 条译文（\(detail)）")
             }
-            STLog.log("translated entries=\(translations.count) expected=\(expectedCount) missing=\(missingCount) failures=\(partialFailures.count)")
+            let fallbackNote = usedFallbacks.isEmpty
+                ? ""
+                : "（已回退：\(usedFallbacks.sorted().joined(separator: "、"))）"
+            STLog.log("translated entries=\(translations.count) expected=\(expectedCount) missing=\(missingCount) failures=\(partialFailures.count) fallbacks=\(usedFallbacks)")
             let changedThumbnails: [CGDirectDisplayID: [UInt8]] = Dictionary(changed.map { ($0.displayID, $0.thumbnail) },
                                                                              uniquingKeysWith: { first, _ in first })
             var results: [ScreenResult] = []
@@ -1335,16 +1782,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
             let uiTaskCancelled = Task.isCancelled
             DispatchQueue.main.async { [weak self] in
-                guard let self,
-                      self.running,
-                      !uiTaskCancelled,
-                      self.generation == currentGeneration,
-                      !self.isPaused,
-                      !IsSecureEventInputEnabled(),
-                      !Self.hasBlockingSystemUI(),
-                      self.screenLockedNow() != true else {
-                    self?.overlay.clear()
+                guard let self else { return }
+                let screenLocked = self.screenLockedNow() == true
+                let decision = ScanStatePolicy.commitDecision(
+                    isRunning: self.running,
+                    taskCancelled: uiTaskCancelled,
+                    generationMatches: self.generation == currentGeneration,
+                    isPaused: self.isPaused,
+                    secureInput: IsSecureEventInputEnabled(),
+                    blockingSystemUI: Self.hasBlockingSystemUI(),
+                    screenLocked: screenLocked)
+                switch decision {
+                case .discard:
+                    // 过期/取消/暂停的旧回调没有权力清理新 generation 的 UI 状态。
                     return
+                case .clearCurrent:
+                    // 只有仍属于当前 generation 的任务遇到瞬时隐私/系统阻挡时才清理。
+                    self.overlay.clear()
+                    self.screenStates.removeAll()
+                    self.stabilityFollowups.removeAll()
+                    self.stabilityGate.resetAll()
+                    self.clearRecentContext()
+                    if screenLocked {
+                        self.noteScreenLockedForScan()
+                        self.pauseScanning(reason: "屏幕已锁定，翻译暂停")
+                    }
+                    return
+                case .apply:
+                    break
                 }
                 self.overlay.coverBackground = cover
                 self.overlay.apply(results)
@@ -1352,21 +1817,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     let thumbnail = changedThumbnails[result.displayID] ?? []
                     let protection = protectionSignatureByDisplay[result.displayID] ?? 0
                     if pendingStability[result.displayID] == true {
-                        // 第一帧只记候选：把 hash 置 0，确保下一轮仍会 OCR 并确认稳定。
-                        // 最多补一次，避免动画文字让 0.1 秒档无限重复识别。
-                        let attempts = (self.stabilityFollowups[result.displayID] ?? 0) + 1
-                        self.stabilityFollowups[result.displayID] = attempts
-                        let hash: UInt64 = attempts <= 1 ? 0 : result.hash
-                        self.screenStates[result.displayID] = (hash, result.blocks, thumbnail, protection)
+                        // 仍是 pending 时保留真实画面 hash，但设置 needsRecheck；
+                        // 下一轮 changed 判断会无条件重扫，不依赖缩略图是否变化。
+                        // 连续 4 轮仍不稳定（长视频字幕/进度条）就停止强制重扫，交给正常画面变化判断降频。
+                        let followups = self.stabilityFollowups[result.displayID] ?? 0
+                        if followups < 4 {
+                            self.stabilityFollowups[result.displayID] = followups + 1
+                            self.screenStates[result.displayID] = (result.hash, result.blocks, thumbnail, protection, true)
+                        } else {
+                            self.stabilityFollowups[result.displayID] = 0
+                            self.screenStates[result.displayID] = (result.hash, result.blocks, thumbnail, protection, false)
+                            STLog.log("stability gate pending cap reached display=\(result.displayID); falling back to normal change detection")
+                        }
                     } else {
                         self.stabilityFollowups[result.displayID] = 0
-                        self.screenStates[result.displayID] = (result.hash, result.blocks, thumbnail, protection)
+                        self.screenStates[result.displayID] = (result.hash, result.blocks, thumbnail, protection, false)
                     }
                 }
                 if partialFailures.isEmpty {
-                    self.control.showStatus("正在实时翻译屏幕", color: .systemGreen)
+                    self.control.showStatus("正在实时翻译屏幕\(fallbackNote)", color: .systemGreen)
                 } else {
-                    self.control.showStatus("部分翻译失败，继续运行：\(partialFailures[0])", color: .systemOrange)
+                    self.control.showStatus("部分翻译失败，继续运行：\(partialFailures[0])\(fallbackNote)", color: .systemOrange)
                 }
             }
         }
@@ -1415,6 +1886,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let response = alert.runModal()
         guard response == .alertFirstButtonReturn else { return false }
         settings.onlineConsentGiven = true
+        return true
+    }
+
+    private func confirmLocalAIRemoteIfNeeded() -> Bool {
+        let config = settings.localAIConfig
+        guard let host = config.host, let identity = config.remoteConsentIdentity else {
+            let alert = NSAlert()
+            alert.messageText = "本地 AI 地址无效"
+            alert.informativeText = "请填写有效的 http:// 或 https:// 服务地址，并确认包含正确的主机名和端口。"
+            alert.addButton(withTitle: "好")
+            alert.runModal()
+            return false
+        }
+        guard !config.isLoopback else { return true }
+        if settings.localAIRemoteConsentIdentity == identity { return true }
+        let alert = NSAlert()
+        alert.messageText = "本地 AI 地址不是本机回环地址"
+        alert.informativeText = """
+        \(host) 是远程地址。开启后，OCR 文字、近期上下文（若已开启）和 API Key 会发送到该服务器；HTTP 地址为明文传输。
+
+        本地 AI 只有使用 127.0.0.1 / localhost 时，文字才不离开本机。是否继续？
+        """
+        alert.addButton(withTitle: "确认使用远程地址")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return false }
+        settings.localAIRemoteConsentIdentity = identity
         return true
     }
 
@@ -1519,7 +2016,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             box.state == .on ? apps[safe: box.tag]?.0 : nil
         }
         invalidateScanner()
-        clearTranslationCache()
+        // 软件范围变化只重扫当前画面，不清空用户的翻译记忆文件。
         if running { restartIfRunning() }
         control.refreshSettings()
     }
@@ -1528,7 +2025,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard mode != settings.appFilterMode else { return }
         settings.appFilterMode = mode
         invalidateScanner()
-        clearTranslationCache()
+        // 切换黑/白名单不删除持久翻译记忆。
         if running { restartIfRunning() }
         control.refreshSettings()
     }
@@ -1582,10 +2079,107 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private func clearRecentContext() {
+        recentContext.removeAll()
+    }
+
+    private func trimTranslationCacheIfNeeded() {
+        guard translationCache.count > 6000 else { return }
+        // 内存缓存没有磁盘记忆的 3000 条上限；超限时回到磁盘中的稳定集合。
+        translationCache = translationMemory.entries
+    }
+
     private func clearTranslationCache() {
         translationCache.removeAll(keepingCapacity: true)
         translationMemory.clear()
+        clearRecentContext()
         translationMemory.flushAsync()
+    }
+
+    private func buildDiagnosticReport() -> String {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info?["CFBundleVersion"] as? String ?? "?"
+        let os = ProcessInfo.processInfo.operatingSystemVersionString
+        #if arch(arm64)
+        let arch = "arm64"
+        #elseif arch(x86_64)
+        let arch = "x86_64"
+        #else
+        let arch = "unknown"
+        #endif
+        let screens = NSScreen.screens.map { screen -> String in
+            "\(screen.localizedName) \(Int(screen.frame.width))x\(Int(screen.frame.height))@\(Int(screen.backingScaleFactor))x"
+        }.joined(separator: "; ")
+        let config = settings.localAIConfig
+        let endpoint = DiagnosticRedactor.redact(config.remoteConsentIdentity ?? config.endpoint)
+        var lines: [String] = []
+        lines.append("ScreenLingo 诊断报告")
+        lines.append("生成时间: \(ISO8601DateFormatter().string(from: Date()))")
+        lines.append("版本: \(version) (build \(build))")
+        lines.append("系统: macOS \(os), \(arch)")
+        lines.append("显示器: \(screens)")
+        lines.append("")
+        lines.append("[运行状态]")
+        lines.append("running=\(running) starting=\(starting) busy=\(busy) paused=\(isPaused)")
+        lines.append("screenLocked=\(screenLocked) sessionInactive=\(sessionInactive)")
+        lines.append("screenRecording=\(CGPreflightScreenCaptureAccess()) accessibility=\(FocusProtector.isTrusted)")
+        lines.append("secureInput=\(IsSecureEventInputEnabled()) blockingSystemUI=\(Self.hasBlockingSystemUI())")
+        lines.append("queuedScan=\(queuedScan) scanProbeActive=\(scanProbeTask != nil)")
+        lines.append("")
+        lines.append("[配置]")
+        lines.append("source=\(settings.source.code) target=\(settings.target.code) engine=\(settings.engine.rawValue)")
+        lines.append("interval=\(settings.interval) cover=\(settings.coverBackground) stabilityGate=\(settings.stabilityGateEnabled) paragraphMerge=\(settings.paragraphMergeEnabled)")
+        lines.append("captureScope=\(settings.captureScope.rawValue) fallbackLocal=\(settings.fallbackToLocalEnabled) fallbackOnline=\(settings.fallbackToOnlineEnabled) onlineConsent=\(settings.onlineConsentGiven)")
+        lines.append("appFilterMode=\(settings.appFilterMode.rawValue) selectedApps=\(settings.selectedBundleIDs.count)")
+        lines.append("localAI.endpoint=\(endpoint) loopback=\(config.isLoopback) plainHTTP=\(config.isPlainHTTP)")
+        lines.append("localAI.model=\(config.model) temperature=\(config.temperature) maxTokens=\(config.maxTokens) context=\(config.contextEnabled)")
+        lines.append("localAI.keyStorage=\(settings.localAIAPIKeyStorageDescription)")
+        lines.append("")
+        lines.append("[本机数据]")
+        lines.append("translationCache(内存)=\(translationCache.count) translationMemory(磁盘)=\(translationMemory.count)")
+        lines.append("glossary=\(glossaryStore.count) enabled=\(glossaryStore.enabledCount)")
+        lines.append("stabilityFollowups=\(stabilityFollowups)")
+        lines.append("")
+        lines.append("[近期日志]")
+        lines.append("STLog.enabled=\(STLog.enabled)")
+        let logURL = DiagnosticPaths.directory.appendingPathComponent("ScreenLingo.log")
+        if let data = try? Data(contentsOf: logURL), let text = String(data: data, encoding: .utf8) {
+            let tail = text.split(separator: "\n", omittingEmptySubsequences: true).suffix(200).joined(separator: "\n")
+            lines.append(DiagnosticRedactor.redact(tail))
+        } else {
+            lines.append("（未找到日志文件；以 ST_LOG=1 启动应用可启用日志）")
+        }
+        lines.append("")
+        lines.append("说明：本报告不包含截图和 API Key；路径与凭据已脱敏。日志末尾仅保留近期错误摘要，可能含极少量模型返回片段，不包含完整 OCR 原文。")
+        return lines.joined(separator: "\n")
+    }
+
+    private func exportDiagnostics() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.plainText]
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd-HHmm"
+        panel.nameFieldStringValue = "ScreenLingo-诊断-\(formatter.string(from: Date())).txt"
+        panel.message = "导出脱敏诊断信息（不含截图与 API Key）"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let report = DiagnosticRedactor.redact(buildDiagnosticReport())
+        do {
+            try Data(report.utf8).write(to: url, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            let alert = NSAlert()
+            alert.messageText = "诊断信息已导出"
+            alert.informativeText = "已保存到：\n\(url.path)\n\n报告已脱敏，不含截图和 API Key；日志末尾可能含极少量模型返回片段。"
+            alert.addButton(withTitle: "好")
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "导出诊断信息失败"
+            alert.informativeText = error.localizedDescription
+            alert.addButton(withTitle: "好")
+            alert.runModal()
+        }
     }
 
     private func presentCaptureError(_ error: Error) {

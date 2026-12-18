@@ -1,3 +1,169 @@
+## 1.4.3 / build 20 — 2026-12-18（审查修复）
+
+### P1
+
+- **重试翻译不再删除持久翻译记忆**：`retryTranslation()` 只清内存 `translationCache`、近期上下文与失败状态并重启扫描，不再走 `translationMemory.clear()`；控制窗按钮帮助文本明确说明。
+- **Keychain 读取缓存与防误删**：新增 `KeychainReadResult` / `readResult` 区分 `found / notFound / failed`；API Key 启动后首次访问一次性读取并缓存，0.1 秒扫描不再反复同步读 Keychain；读取失败时保留旧版明文备用值，空输入保存返回 `preservedAfterReadFailure`，不删除原 Key；设置窗口给出橙色提示与保存结果分类。
+- **endpoint 与缓存签名**：`chatCompletionsURL` / `modelsURL` 改用 `URLComponents` 拼路径，保留 query 与请求所需 userinfo，支持 `host`、`host/v1`、`host/v1/chat/completions` 与自定义前缀；`cacheSignature` 脱敏 userinfo/query 并只保留 query 的 FNV 短摘要，避免凭据进入持久记忆 key 与导出 JSON。
+- **导入安全**：翻译记忆导入上限 20 MB、术语库 5 MB；替换导入翻译记忆前确认文件名与当前条数；导入返回 `added / updated / skipped / effective`，窗口显示真实结果。
+
+### P2
+
+- 扫描队列：`prefetched` 移到 `guard !busy` 之后；前台窗口变为 `nil` 也清理覆盖层；稳定闸门同一显示器连续 4 轮 pending 后停止强制重扫。
+- 状态：部分失败状态附带回退说明；`localAIConfig` 与上下文开关按扫描快照；缓存未命中时按回退链读取回退引擎的持久 tag。
+- 翻译记忆：`flushAsync` 0.8 秒 debounce；merge 覆盖同 key 时刷新到最近顺序；语言码统一为 `KnownTargetCodes`；本地 AI 设置保存后清除旧签名条目。
+- 本地 AI：`probe` 在 `/models` 404/405 或空列表时直接测试 chat；`reasoning_effort` 仅对推理模型发送，并在 400 指向该字段时去掉重试；批量 400/413/422 也逐条回退；`looksLikeProperName` 不再把 CANCEL/SAVE/NEXT/DONE 或 “Version 2” 当专名；设置窗口模型非空校验、获取列表不覆盖当前模型、测试/获取不持久化远程同意。
+- 术语库：`"*"` 与 `""` 归一化、更新保留启停状态、导入去重与 version 校验、短术语仅整行匹配、长术语词边界、全半角折叠、保存失败提示与损坏文件备份。
+- 诊断/其他：补 JSON 引号键与 URL userinfo 脱敏；措辞改为“不含截图和 API Key；日志尾部可能含极少量模型返回片段”；Translator 缓存参数统一与取消归还在线槽位；语言包入口始终可用；`DebugLog` 目录检查一次性；窗口不再每次居中。
+- 发布 ZIP 使用排除 `__MACOSX/` 与 `.DS_Store` 的打包方式。
+
+### 验证
+
+- `Tools/RunSelfTests.sh` 四组全部 PASS：新增 `SettingsSelfTest`（带 query/userinfo endpoint、cacheSignature 脱敏、consent identity、专名判断、语言码一致），`PipelineSelfTest` 增补全角/短术语/通配去重/版本拒绝/导入计数/记忆 merge 顺序/JSON 与 URL 脱敏断言。
+- `./build.sh` 0 error / 0 warning，`codesign --verify --deep --strict` 通过；Info.plist 更新为 1.4.3 / build 20。
+- build 20 未重新执行界面自动化与真实屏幕回归；待重新授权后按 `docs/Release-1.4.3.md` 12 步清单验证。
+
+## 1.4.3 / build 19 — 2026-12-18（初版）
+
+### 最新帧优先 single-flight 队列
+
+- 扫描忙碌时不再直接丢弃定时触发：记录 `queuedScan`，并每 0.2–0.5 秒用探针截取最新画面与在途帧缩略图比较。
+- 只有画面hash 不同且缩略图像素差达到 6%，或当前显示器集合/保护区域变化时才抢占：递增 generation、取消旧任务、清空旧覆盖层与状态，并直接用预取帧开始新一轮扫描。
+- `scanAttemptID` 隔离探针回调与新的扫描实例，防止旧探针误抢占刚开始的新扫描；翻译期间合并的触发在任务结束后立即补扫。
+
+### 用户自定义术语库
+
+- 新增 `CustomGlossary.swift` 与“术语库…”窗口：增删改、启停、按目标语言或所有目标语言保存、JSON 导入（合并更新）与导出。
+- 整行匹配忽略大小写、多余空白、末尾省略号和冒号；指定目标语言的术语优先于通配术语；命中后直接覆盖内置词表和模型输出，不读写翻译缓存。
+- 本地 AI 会把命中的术语（最多 12 条）作为 `Mandatory user glossary` 提示词注入；本地 AI 运行时缓存 key 加入术语指纹。
+- 数据存于 `~/Library/Application Support/ScreenLingo/glossary.json`，最多 2000 条，目录 `0700`、文件 `0600`、原子写入。
+
+### 翻译记忆管理 UI 与数据安全
+
+- 新增“翻译记忆…”窗口：显示最近 300 条（引擎、语言对、原文、译文），支持导出 JSON、合并导入、替换导入和二次确认清空；导入/清空后同步内存缓存。
+- `TranslationMemoryStore` 新增记录解析（兼容 localAI 引擎 tag 及原文包含 `|`）、导入导出与最近记录接口。
+- 修复：切换软件范围（黑/白名单、勾选应用）和新增的捕获范围切换不再调用清空翻译记忆，只重置当前画面；用户数据只能通过记忆管理窗口的“清空全部”显式删除。
+
+### 可选回退链与隐私守卫
+
+- 主引擎整组失败后先逐条重试；仍缺失的行按回退链补翻：主引擎为本地 AI 或在线时可回退 Apple 本地翻译；在线回退必须同时开启开关且已明确同意联网，绝不静默上传。
+- 状态显示“已回退：…”；各引擎译文分别按自己的引擎 key 写入翻译缓存/记忆。
+- 修复：未同意在线翻译时“允许回退到在线 MyMemory”复选框不再被禁用，勾选后由确认弹窗决定是否开启。
+
+### 捕获范围：整屏 / 仅当前活动窗口
+
+- 新增 `CaptureScope` 设置、控制窗下拉框与菜单子菜单。
+- “仅当前活动窗口”按全局窗口列表只放行最前面的非本应用普通窗口，且只在其所在屏幕放行；其他窗口、桌面背景和其它屏幕均排除，本应用自己的控制窗/面板继续受保护。
+
+### 本地 AI 设置增强
+
+- 新增常用预设（Bionic `127.0.0.1:1235`、LM Studio `127.0.0.1:1234`、Ollama `127.0.0.1:11434`）。
+- 地址输入实时提示“本机回环 / 远程地址（HTTP 明文）/ 无效地址”，窗口标题与说明随地址变化。
+- 新增“获取模型列表”，从服务端 `/models` 获取并排序去重，可在下拉框中直接选择模型；连接失败时显示服务端地址或错误状态。
+
+### 脱敏诊断导出
+
+- 新增 `DiagnosticRedactor` 与“导出诊断…”：报告包含版本、系统、显示器、运行/权限状态、关键配置、内存/记忆/术语计数和最近 200 行日志。
+- 脱敏 Bearer token、`sk-…`、api_key/token/password/secret、Authorization 头和用户主目录；不包含截图、OCR 原文和 API Key；默认以 `0600` 权限写入。
+
+### 控制窗与无障碍
+
+- 控制窗改为可滚动容器并支持缩放（最小 430×480），新增翻译范围、回退复选框、术语库/翻译记忆/导出诊断入口。
+- 为关键控件、状态、表格和弹窗补充 VoiceOver 标签与帮助文本。
+
+### 验证
+
+- `Tools/RunSelfTests.sh` 三组测试全部 PASS：扫描状态策略；持久缓存（2205 条重载一致、FIFO、0600、清空、flush 顺序）；1.4.3 管线策略（同意守卫、抢占阈值、通配/指定术语优先级、0600、导入导出、记忆解析含 `|`、诊断脱敏）。
+- `./build.sh` 在 macOS 27.2.1 (26B131) arm64 上完整编译 0 error / 0 warning，ad-hoc 签名校验通过。
+- 界面自动化检查了控制窗（含滚动区、回退复选框可点击）、术语库增删、翻译记忆 1257 条显示、本地 AI 设置及诊断导出内容与权限；测试后已恢复用户翻译记忆与偏好。
+- 当前 ad-hoc 重建后屏幕录制/辅助功能均未授权，真实截屏→OCR→翻译→覆盖、最新帧抢占、回退链和仅活动窗口过滤仍待重新授权后按 `docs/Release-1.4.3.md` 清单回归。
+
+## 1.4.2 — 2026-12-13（源码修复稿）
+
+### P0：扫描状态机
+
+- 稳定闸门增加独立 `needsRecheck` 状态。只要 OCR 行仍 pending，下一轮就强制重扫，不再依赖 hash 或缩略图变化；静止画面中未稳定的行不会永久漏翻。
+- 将 UI 提交决策拆为 `discard / clearCurrent / apply`。已取消、已暂停或 generation 过期的旧回调不再清理新一轮覆盖层；只有当前 generation 遇到安全输入、系统阻挡窗口或锁屏才执行清理。
+- 稳定闸门开关切换、应用/窗口切换、锁屏/暂停/唤醒、显示器热插拔、安全输入和截屏失败时，统一复位稳定候选、屏幕状态及近期上下文，恢复后强制重新 OCR。
+- 安全输入和系统安全窗口检查移到 `busy` 守卫之前；定时检查即使在翻译请求进行中也会取消当前 generation，避免后续批次继续发送屏幕文字。已经送达远程服务的在途请求无法保证撤回。
+
+### 缓存、上下文与 endpoint 隐私
+
+- 本地 AI 上下文改为默认关闭；只保留当前应用/窗口/源语言/目标语言/引擎对应的上下文，并按最新输入顺序保留最近记录。上下文开启时不命中跨启动持久缓存。
+- API Key 优先使用 Keychain，旧版 UserDefaults 明文 Key 会尝试迁移；Keychain 写入失败时 UI 明确提示本机偏好设置明文兜底。
+- 远程 endpoint 同意范围绑定协议、主机、端口和 API 路径；测试连接同样需要同意。loopback 判断覆盖 IPv4 127/8、IPv6 ::1 和 localhost 子域。
+- 持久缓存同步 flush 通过同一串行 I/O 队列执行，避免较早的异步快照在退出时反向覆盖最新数据。
+
+### 发布前检查
+
+- 新增 `ScanStatePolicy` 纯状态策略和 `ScanStateSelfTest`，覆盖 pending 静止画面强制复扫、稳定画面跳过、保护区域变化、旧 generation 回调隔离。
+- 扩展 `CacheSelfTest`，覆盖 FIFO 淘汰、重载、0600 权限、清空落盘和异步旧快照不能覆盖同步最新快照。
+- `build.sh` 先运行 `Tools/RunSelfTests.sh`，只有自测通过才删除并重建旧 app，避免测试失败时先破坏已有构建产物。
+- README、英文 README、安装说明和 Info.plist 同步至 1.4.2 / build 18。复杂表格的段落识别仍属几何启发式，不保证所有表格结构均不合并。
+
+### 验证与限制
+
+- `Tools/RunSelfTests.sh`：扫描状态策略测试 PASS；缓存测试 PASS（2205 条重载一致、FIFO 裁剪、0600、清空落盘、flush 顺序）。
+- `swiftc -parse Sources/*.swift`：通过。
+- 当前执行环境为 Linux，无法使用 macOS 26 AppKit、Vision、ScreenCaptureKit、Translation 和 Security SDK；本轮没有生成 1.4.2.app、DMG 或安装 ZIP，也没有完成真实三引擎、锁屏/唤醒、安全输入、多显示器和 TCC 回归。
+- 下一步必须在目标 Mac 执行 `./build.sh`，再按 `docs/Release-1.4.2.md` 完成实机清单。
+
+## 1.4.1 — 2026-12-13
+
+### 版本定位
+
+以 1.4.0 / build 16 为基线制作独立修复副本，保留 1.4.0 原始版本。重点修复实时扫描状态机、本地 AI 异常输出与取消、上下文隔离、Keychain、段落误合并、缓存签名和发布包一致性。
+
+### P0 状态机
+
+- 稳定闸门第二帧仍 pending 时继续把 hash 置 0，不再写真实 hash；未稳定行会在后续扫描中补翻，不会永久缺失。
+- 最终 UI guard 失败时同时清空 `screenStates`、`stabilityFollowups`、`stabilityGate` 和近期上下文；瞬时安全输入、系统弹窗或锁屏恢复后，画面不变也会重新 OCR。
+- 切换应用、窗口、显示器、目标语言、源语言或引擎时，重置稳定闸门和上下文；显示器热插拔同时复位前台窗口状态。
+
+### 本地 AI 与隐私
+
+- `LocalAIClient` 拆分批量请求和单条请求：单条最多重试一次，不再递归调用自身；批量异常只逐条回退，明确错误直接抛出。
+- 每个分批、逐条和 HTTP 请求前检查取消；取消错误不再被 `try?` 吞掉后继续请求。
+- `max_tokens` 改为尊重用户上限，不再用 `max()` 把它当成最低值。
+- 用显式字典写入替代 `Dictionary(uniqueKeysWithValues:)`，重复文本不再触发崩溃。
+- 上下文按 `bundleID + windowID + source + target + engine` 隔离；切换应用/窗口/语言/引擎、停止扫描和清空缓存时清理。
+- 本地 AI 上下文开关加入设置窗口；开启时最多发送 6 行近期文字和译文，并在界面说明。开启上下文的译文不写入跨启动持久缓存，避免不同场景串用。
+- API Key 改用 macOS Keychain 保存，并迁移 1.4.0 的 UserDefaults 明文 Key；Keychain 不可用时才回退并记录日志。
+- 非 loopback endpoint 在保存和启用引擎时弹窗确认，说明 OCR 文字、近期上下文和 API Key 会离开本机；HTTP 地址标注为明文。
+- 本地 AI 缓存签名加入温度、maxTokens、上下文开关、是否设置 Key 和版本前缀；修改参数后不会误命中旧缓存。
+- 可疑译文只拦“仅大小写/标点变化”和明显英文解释句；GitHub、iPhone 15、API 等产品名/缩写允许原样保留。
+
+### OCR、段落与覆盖层
+
+- 段落合并增加列表/编号标记、左边缘对齐、句末标点后接大写字母等判断；几何相邻但语义不确定时不再合并。
+- `FocusProtector` 缓存加入输入框 frame；拖动、缩放或滚动后不再用旧矩形保护错误位置。
+- 语言包窗口关闭旧窗口前断开 delegate，避免 `windowWillClose` 清空新 `onReady`；关闭按钮只关闭自己的窗口。
+- 覆盖层 `retarget` 把背景色和文字颜色纳入 epsilon 判断，颜色变化时不再保留旧色。
+
+### 缓存与退出
+
+- 持久翻译记忆升级为 version 2，保存插入顺序 `order`；旧文件兼容加载，重载后 FIFO 顺序稳定。加载时重新收紧目录 `0700`、文件 `0600`。
+- 在线 MyMemory 遇 429 时，如果本轮已有成功条目，先返回部分结果并设置冷却；只有空结果才抛冷却错误。
+- 内存翻译缓存增加上限，超过 6000 条时回落到磁盘记忆集合。
+- 正常退出时同步 `translationMemory.flush()`，最后一次异步写入不再因进程退出丢失。
+
+### 文档与发布
+
+- 版本号改为 1.4.1 / build 17；README、CHANGELOG、安装说明和版本说明同步。
+- `ST_DUMP` 路径改为实际使用的 `~/Library/Logs/ScreenLingo/capture-<显示器ID>.png`。
+- 发布 ZIP 使用 `ditto --norsrc --noextattr` / `zip -r -X` 思路清理 `__MACOSX` 资源叉。
+- 编译加入 `-framework Security`。
+
+### 验证
+
+- `swiftc -parse Sources/*.swift` 通过；`build.sh` 编译通过，0 error、0 warning。
+- `CacheSelfTest` 通过：`entries=2204 reload=2204 permissions=0600 clear=empty`。
+- Keychain 自测通过：write / read / delete。
+- 本地 AI 12 条批量翻译通过：分批、短标签和 GitHub / iPhone 15 产品名保留均正常。
+- 模拟服务持续返回“解释行 + 译文”时只发出 3 个请求后返回，不再递归。
+- 1.4.1 安装到 `/Applications/ScreenLingo.app`，实机 Safari 测试页出现中文原位覆盖；GitHub、iPhone 15 保留原文。
+- 仍建议在目标 Mac 上补跑整页 30 段、安全输入、在线 429、锁屏/唤醒和多显示器热插拔回归。
+
 ## 1.4.0 — 2026-12-13
 
 ### 版本定位
